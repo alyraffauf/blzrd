@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::stream::{self, StreamExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::cli::CommonArgs;
@@ -16,6 +16,11 @@ struct PreCopyOutcome {
     prewarmed: Option<PrewarmedTarget>,
     copy_result: anyhow::Result<()>,
     copied_or_skipped: bool,
+}
+
+struct PreCopyTask {
+    handle: JoinHandle<PreCopyOutcome>,
+    progress_rx: mpsc::UnboundedReceiver<String>,
 }
 
 /// Filter, validate, build, and deploy the jobs for the given operation.
@@ -95,10 +100,7 @@ async fn build_and_precopy(
     parallelism: usize,
     mut prewarmed_targets: HashMap<String, JoinHandle<anyhow::Result<PrewarmedTarget>>>,
     ui: &Ui,
-) -> anyhow::Result<(
-    HashMap<String, String>,
-    HashMap<String, JoinHandle<PreCopyOutcome>>,
-)> {
+) -> anyhow::Result<(HashMap<String, String>, HashMap<String, PreCopyTask>)> {
     ui.start_section("Building");
     let ordered_jobs: Vec<(String, &JobSpec)> = sorted_job_names(jobs)
         .into_iter()
@@ -109,8 +111,7 @@ async fn build_and_precopy(
         .collect();
 
     let copy_semaphore = Arc::new(Semaphore::new(parallelism));
-    let mut precopy_tasks: HashMap<String, JoinHandle<PreCopyOutcome>> =
-        HashMap::with_capacity(jobs.len());
+    let mut precopy_tasks: HashMap<String, PreCopyTask> = HashMap::with_capacity(jobs.len());
 
     let build_result = nix::build_closures(
         &ordered_jobs,
@@ -126,47 +127,55 @@ async fn build_and_precopy(
             let output_path = output_path.to_owned();
             let prewarm_handle = prewarmed_targets.remove(name);
             let semaphore = Arc::clone(&copy_semaphore);
+            let (progress_tx, progress_rx) = mpsc::unbounded_channel();
 
             // Start copying the closure to `/nix/store` on the target immediately
             // while remaining nodes finish building. Activation still waits for all
             // builds to succeed.
+            let handle = tokio::spawn(async move {
+                let prewarmed = match prewarm_handle {
+                    Some(handle) => handle.await.ok().and_then(Result::ok),
+                    None => None,
+                };
+
+                let profile_already_set = prewarmed
+                    .as_ref()
+                    .and_then(|p| p.current_profile.as_deref())
+                    .is_some_and(|current| current == output_path);
+
+                if profile_already_set {
+                    return PreCopyOutcome {
+                        prewarmed,
+                        copy_result: Ok(()),
+                        copied_or_skipped: true,
+                    };
+                }
+
+                let _permit = semaphore.acquire().await.ok();
+                let copy_result = nix::copy_closure(
+                    &output_path,
+                    &target,
+                    options.host_key_policy,
+                    options.substitute_on_destination,
+                    |line| {
+                        let _ = progress_tx.send(line.to_owned());
+                    },
+                )
+                .await;
+                let copied_or_skipped = copy_result.is_ok();
+                PreCopyOutcome {
+                    prewarmed,
+                    copy_result,
+                    copied_or_skipped,
+                }
+            });
+
             precopy_tasks.insert(
                 name.to_owned(),
-                tokio::spawn(async move {
-                    let prewarmed = match prewarm_handle {
-                        Some(handle) => handle.await.ok().and_then(Result::ok),
-                        None => None,
-                    };
-
-                    let profile_already_set = prewarmed
-                        .as_ref()
-                        .and_then(|p| p.current_profile.as_deref())
-                        .is_some_and(|current| current == output_path);
-
-                    if profile_already_set {
-                        return PreCopyOutcome {
-                            prewarmed,
-                            copy_result: Ok(()),
-                            copied_or_skipped: true,
-                        };
-                    }
-
-                    let _permit = semaphore.acquire().await.ok();
-                    let copy_result = nix::copy_closure(
-                        &output_path,
-                        &target,
-                        options.host_key_policy,
-                        options.substitute_on_destination,
-                        |_| {},
-                    )
-                    .await;
-                    let copied_or_skipped = copy_result.is_ok();
-                    PreCopyOutcome {
-                        prewarmed,
-                        copy_result,
-                        copied_or_skipped,
-                    }
-                }),
+                PreCopyTask {
+                    handle,
+                    progress_rx,
+                },
             );
         },
     )
@@ -178,7 +187,9 @@ async fn build_and_precopy(
             Ok((closures, precopy_tasks))
         }
         Err(error) => {
-            abort_handles(precopy_tasks);
+            for task in precopy_tasks.into_values() {
+                task.handle.abort();
+            }
             abort_handles(prewarmed_targets);
             ui.finish_section_failure();
             Err(error)
@@ -189,7 +200,7 @@ async fn build_and_precopy(
 async fn deploy_closures(
     jobs: HashMap<String, JobSpec>,
     closures: HashMap<String, String>,
-    mut precopy_tasks: HashMap<String, JoinHandle<PreCopyOutcome>>,
+    mut precopy_tasks: HashMap<String, PreCopyTask>,
     parallelism: usize,
     options: DeployOptions,
     ui: &Ui,
@@ -205,9 +216,15 @@ async fn deploy_closures(
                 let label = deployment_label(&name, &spec);
                 let result = async {
                     let (prewarmed, already_copied) = match precopy {
-                        Some(handle) => {
+                        Some(PreCopyTask {
+                            handle,
+                            mut progress_rx,
+                        }) => {
                             if !handle.is_finished() {
                                 ui.report_job_progress(&label, "Copying closure");
+                                while let Some(message) = progress_rx.recv().await {
+                                    ui.report_job_progress(&label, &message);
+                                }
                             }
                             let outcome = handle
                                 .await

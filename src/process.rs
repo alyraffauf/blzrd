@@ -63,6 +63,7 @@ pub async fn run_streaming_stderr(
         .with_context(|| format!("failed to capture stderr from {display}"))?;
     let mut stderr = BufReader::new(stderr);
     let mut line = Vec::new();
+    let mut stderr_tail = Vec::new();
     while stderr
         .read_until(b'\n', &mut line)
         .await
@@ -73,6 +74,10 @@ pub async fn run_streaming_stderr(
         let message = message.trim_end_matches(['\r', '\n']);
         if !message.is_empty() {
             on_line(message);
+            if stderr_tail.len() >= 25 {
+                stderr_tail.remove(0);
+            }
+            stderr_tail.push(message.to_owned());
         }
         line.clear();
     }
@@ -81,7 +86,12 @@ pub async fn run_streaming_stderr(
         .wait()
         .await
         .with_context(|| format!("failed waiting for {display}"))?;
-    anyhow::ensure!(status.success(), "{display} failed: {status}");
+    if !status.success() {
+        if stderr_tail.is_empty() {
+            anyhow::bail!("{display} failed: {status}");
+        }
+        anyhow::bail!("{display} failed ({status}): {}", stderr_tail.join("\n"));
+    }
     Ok(())
 }
 
