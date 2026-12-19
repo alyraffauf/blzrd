@@ -9,15 +9,65 @@ use uuid::Uuid;
 
 use crate::models::{BuildResult, JobSpec, SystemType};
 use crate::op::Operation;
-use crate::process::{run_json, run_json_with_env, run_streaming_stderr, run_with_env};
+use crate::process::{
+    run_json_streaming_stderr, run_json_with_env, run_streaming_stderr, run_with_env,
+};
 use crate::ssh::{Connection, HostKeyPolicy, RunError};
 
 const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const ACTIVATION_TIMEOUT: Duration = Duration::from_mins(5);
 
-/// Build all job derivations in a single batched pass, skipping outputs that are
-/// already valid in the local Nix store.
+const NIX_ACT_BUILD: u64 = 105;
+const NIX_ACT_SUBSTITUTE: u64 = 106;
+
+/// Options controlling how closures are copied and activated on targets.
+#[derive(Debug, Clone, Copy)]
+pub struct DeployOptions {
+    pub operation: Operation,
+    pub host_key_policy: HostKeyPolicy,
+    pub substitute_on_destination: bool,
+}
+
+/// Pre-established SSH ControlMaster connection plus the target's active
+/// system profile store path (if readable).
+pub struct PrewarmedTarget {
+    pub connection: Connection,
+    pub current_profile: Option<String>,
+}
+
+/// Open an SSH ControlMaster to `spec.target()` and inspect its active system
+/// profile symlink while evaluation/building are running.
+pub async fn prewarm_target(
+    spec: &JobSpec,
+    host_key_policy: HostKeyPolicy,
+) -> Result<PrewarmedTarget> {
+    let target = spec.target();
+    let mut connection = Connection::connect(&target, host_key_policy).await?;
+    let current_profile = query_current_profile(&mut connection, spec.system).await;
+    Ok(PrewarmedTarget {
+        connection,
+        current_profile,
+    })
+}
+
+fn system_profile_path(system: SystemType) -> &'static str {
+    match system {
+        SystemType::Nixos | SystemType::Darwin => "/nix/var/nix/profiles/system",
+        SystemType::SystemManager => "/nix/var/nix/profiles/system-manager-profiles/system-manager",
+    }
+}
+
+async fn query_current_profile(connection: &mut Connection, system: SystemType) -> Option<String> {
+    let profile = system_profile_path(system);
+    let stdout = connection.run("readlink", &["-f", profile]).await.ok()?;
+    let resolved = String::from_utf8_lossy(&stdout).trim().to_owned();
+    resolved.starts_with("/nix/store/").then_some(resolved)
+}
+
+/// Build all job derivations in a single batched pass, skipping outputs already
+/// valid in the local Nix store and streaming per-job completion callbacks as
+/// each derivation finishes.
 pub async fn build_closures<OnJobBuilt>(
     jobs: &[(String, &JobSpec)],
     build_host: &str,
@@ -25,13 +75,14 @@ pub async fn build_closures<OnJobBuilt>(
     mut on_job_built: OnJobBuilt,
 ) -> Result<HashMap<String, String>>
 where
-    OnJobBuilt: FnMut(&str),
+    OnJobBuilt: FnMut(&str, &str),
 {
     let mut closures = HashMap::with_capacity(jobs.len());
     if jobs.is_empty() {
         return Ok(closures);
     }
 
+    // Fast-path: only invoke `nix path-info` for store paths that actually exist on disk.
     let candidate_outputs: Vec<&str> = jobs
         .iter()
         .map(|(_, spec)| spec.out_path.as_str())
@@ -46,7 +97,7 @@ where
     for (name, spec) in jobs {
         if !spec.out_path.is_empty() && existing_outputs.contains(&spec.out_path) {
             closures.insert(name.clone(), spec.out_path.clone());
-            on_job_built(name);
+            on_job_built(name, &spec.out_path);
             continue;
         }
 
@@ -60,8 +111,14 @@ where
         return Ok(closures);
     }
 
+    let mut notified = HashSet::with_capacity(pending_jobs.len());
     let built_outputs = if build_host == "localhost" {
-        build_local_closures(&unique_drvs).await?
+        build_local_closures_streaming(&unique_drvs, &pending_jobs, |name, out_path| {
+            if notified.insert(name.to_owned()) {
+                on_job_built(name, out_path);
+            }
+        })
+        .await?
     } else {
         build_remote_closures(&unique_drvs, build_host, host_key_policy).await?
     };
@@ -71,7 +128,9 @@ where
             .get(&spec.drv_path)
             .with_context(|| format!("build result for {name} missing 'out' output"))?;
         closures.insert(name.to_owned(), output.clone());
-        on_job_built(name);
+        if notified.insert(name.to_owned()) {
+            on_job_built(name, output);
+        }
     }
 
     Ok(closures)
@@ -136,6 +195,26 @@ fn parse_valid_store_paths(json: &[u8]) -> Result<HashSet<String>> {
     }
 }
 
+#[derive(Deserialize)]
+struct NixInternalEvent {
+    action: String,
+    id: Option<u64>,
+    #[serde(rename = "type")]
+    activity_type: Option<u64>,
+    #[serde(default)]
+    fields: Vec<serde_json::Value>,
+}
+
+enum TrackedActivity {
+    Drv(String),
+    Out(String),
+}
+
+fn parse_nix_internal_event(line: &str) -> Option<NixInternalEvent> {
+    let payload = line.strip_prefix("@nix ")?;
+    serde_json::from_str(payload).ok()
+}
+
 fn drv_out_installables(drv_paths: &[String]) -> Vec<String> {
     drv_paths
         .iter()
@@ -143,13 +222,84 @@ fn drv_out_installables(drv_paths: &[String]) -> Vec<String> {
         .collect()
 }
 
-async fn build_local_closures(drv_paths: &[String]) -> Result<HashMap<String, String>> {
+async fn build_local_closures_streaming(
+    drv_paths: &[String],
+    pending_jobs: &[(&str, &JobSpec)],
+    mut on_job_ready: impl FnMut(&str, &str),
+) -> Result<HashMap<String, String>> {
+    let mut jobs_by_drv: HashMap<&str, Vec<(&str, &str)>> = HashMap::with_capacity(drv_paths.len());
+    let mut jobs_by_out: HashMap<&str, Vec<(&str, &str)>> =
+        HashMap::with_capacity(pending_jobs.len());
+    for &(name, spec) in pending_jobs {
+        if !spec.out_path.is_empty() {
+            jobs_by_drv
+                .entry(spec.drv_path.as_str())
+                .or_default()
+                .push((name, spec.out_path.as_str()));
+            jobs_by_out
+                .entry(spec.out_path.as_str())
+                .or_default()
+                .push((name, spec.out_path.as_str()));
+        }
+    }
+
     let installables = drv_out_installables(drv_paths);
-    let mut args = Vec::with_capacity(installables.len() + 3);
-    args.extend(["build", "--no-link", "--json"]);
+    let mut args = Vec::with_capacity(installables.len() + 5);
+    args.extend([
+        "build",
+        "--no-link",
+        "--json",
+        "--log-format",
+        "internal-json",
+    ]);
     args.extend(installables.iter().map(String::as_str));
 
-    let results: Vec<BuildResult> = run_json("nix", &args).await?;
+    let mut active_activities: HashMap<u64, TrackedActivity> = HashMap::new();
+
+    let results: Vec<BuildResult> = run_json_streaming_stderr("nix", &args, &[], |line| {
+        let Some(event) = parse_nix_internal_event(line) else {
+            return;
+        };
+        let Some(id) = event.id else {
+            return;
+        };
+
+        match event.action.as_str() {
+            "start" => {
+                let Some(path) = event.fields.first().and_then(serde_json::Value::as_str) else {
+                    return;
+                };
+                match event.activity_type {
+                    Some(NIX_ACT_BUILD) if jobs_by_drv.contains_key(path) => {
+                        active_activities.insert(id, TrackedActivity::Drv(path.to_owned()));
+                    }
+                    Some(NIX_ACT_SUBSTITUTE) if jobs_by_out.contains_key(path) => {
+                        active_activities.insert(id, TrackedActivity::Out(path.to_owned()));
+                    }
+                    _ => {}
+                }
+            }
+            "stop" => {
+                let Some(activity) = active_activities.remove(&id) else {
+                    return;
+                };
+                let ready_jobs = match &activity {
+                    TrackedActivity::Drv(drv) => jobs_by_drv.get(drv.as_str()),
+                    TrackedActivity::Out(out) => jobs_by_out.get(out.as_str()),
+                };
+                if let Some(entries) = ready_jobs {
+                    for &(name, out_path) in entries {
+                        if Path::new(out_path).exists() {
+                            on_job_ready(name, out_path);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    })
+    .await?;
+
     map_build_outputs(drv_paths, results)
 }
 
@@ -231,53 +381,117 @@ fn map_build_outputs(
     Ok(mapped)
 }
 
+/// Copy `output_path` to `target`'s Nix store via `ssh-ng://`.
+pub async fn copy_closure(
+    output_path: &str,
+    target: &str,
+    host_key_policy: HostKeyPolicy,
+    substitute_on_destination: bool,
+    report: impl FnMut(&str),
+) -> Result<()> {
+    let nix_ssh_options = nix_ssh_options(host_key_policy);
+    let nix_env = [("NIX_SSHOPTS", nix_ssh_options.as_str())];
+    let remote_store = format!("ssh-ng://{target}");
+
+    let mut args = vec!["copy", "--log-format", "raw"];
+    if substitute_on_destination {
+        args.push("--substitute-on-destination");
+    }
+    args.extend(["--to", &remote_store, output_path, "--no-check-sigs"]);
+
+    run_streaming_stderr("nix", &args, &nix_env, report)
+        .await
+        .with_context(|| format!("copy to {target}"))?;
+
+    Ok(())
+}
+
+/// Copy (if not already copied or already active on the target) and activate a
+/// built closure on `spec.target()`.
 pub async fn deploy_closure(
     spec: &JobSpec,
     output_path: &str,
-    operation: Operation,
-    host_key_policy: HostKeyPolicy,
-    substitute_on_destination: bool,
+    options: DeployOptions,
+    prewarmed: Option<PrewarmedTarget>,
+    already_copied: bool,
     mut report: impl FnMut(&str),
 ) -> Result<()> {
-    let target = spec.target();
-    report("Copying closure");
-
-    // Overlap the SSH ControlMaster handshake with `nix copy` when host-key
-    // checking is strict (no writes to `known_hosts` to race on).
-    let ssh_connect_task = (host_key_policy == HostKeyPolicy::Strict).then(|| {
-        let target = target.clone();
-        tokio::spawn(async move { Connection::connect(&target, host_key_policy).await })
-    });
-
-    let copy_result = copy_closure(
-        output_path,
-        &target,
+    let DeployOptions {
+        operation,
         host_key_policy,
         substitute_on_destination,
-        &mut report,
-    )
-    .await;
+    } = options;
+    let target = spec.target();
+    let profile_already_set = prewarmed
+        .as_ref()
+        .and_then(|p| p.current_profile.as_deref())
+        .is_some_and(|current| current == output_path);
 
-    if let Err(error) = copy_result {
-        if let Some(handle) = ssh_connect_task {
-            handle.abort();
+    let need_copy = !already_copied && !profile_already_set;
+
+    let mut connection = match prewarmed {
+        Some(prewarmed) => {
+            if need_copy {
+                report("Copying closure");
+                copy_closure(
+                    output_path,
+                    &target,
+                    host_key_policy,
+                    substitute_on_destination,
+                    &mut report,
+                )
+                .await?;
+            }
+            prewarmed.connection
         }
-        return Err(error);
-    }
+        None => {
+            // Overlap SSH handshake with `nix copy` when strict host-key checking is active.
+            let ssh_connect_task =
+                (need_copy && host_key_policy == HostKeyPolicy::Strict).then(|| {
+                    let target = target.clone();
+                    tokio::spawn(async move { Connection::connect(&target, host_key_policy).await })
+                });
 
-    let mut connection = match ssh_connect_task {
-        Some(handle) => handle
-            .await
-            .context("SSH connection task panicked")?
-            .with_context(|| format!("activation on {target}"))?,
-        None => Connection::connect(&target, host_key_policy)
-            .await
-            .with_context(|| format!("activation on {target}"))?,
+            if need_copy {
+                report("Copying closure");
+                let copy_result = copy_closure(
+                    output_path,
+                    &target,
+                    host_key_policy,
+                    substitute_on_destination,
+                    &mut report,
+                )
+                .await;
+
+                if let Err(error) = copy_result {
+                    if let Some(handle) = ssh_connect_task {
+                        handle.abort();
+                    }
+                    return Err(error);
+                }
+            }
+
+            match ssh_connect_task {
+                Some(handle) => handle
+                    .await
+                    .context("SSH connection task panicked")?
+                    .with_context(|| format!("activation on {target}"))?,
+                None => Connection::connect(&target, host_key_policy)
+                    .await
+                    .with_context(|| format!("activation on {target}"))?,
+            }
+        }
     };
 
     report("Activating");
     let activation_unit = format!("blzrd-activate-{}", Uuid::new_v4().simple());
-    let commands = activation_commands(spec, output_path, operation, &activation_unit)?;
+    let commands = activation_commands(
+        spec,
+        output_path,
+        operation,
+        &activation_unit,
+        profile_already_set,
+    )?;
 
     let uses_systemd_unit = matches!(
         (spec.system, operation),
@@ -320,35 +534,12 @@ pub async fn deploy_closure(
     activation_result
 }
 
-async fn copy_closure(
-    output_path: &str,
-    target: &str,
-    host_key_policy: HostKeyPolicy,
-    substitute_on_destination: bool,
-    report: impl FnMut(&str),
-) -> Result<()> {
-    let nix_ssh_options = nix_ssh_options(host_key_policy);
-    let nix_env = [("NIX_SSHOPTS", nix_ssh_options.as_str())];
-    let remote_store = format!("ssh-ng://{target}");
-
-    let mut args = vec!["copy", "--log-format", "raw"];
-    if substitute_on_destination {
-        args.push("--substitute-on-destination");
-    }
-    args.extend(["--to", &remote_store, output_path, "--no-check-sigs"]);
-
-    run_streaming_stderr("nix", &args, &nix_env, report)
-        .await
-        .with_context(|| format!("copy to {target}"))?;
-
-    Ok(())
-}
-
 fn activation_commands(
     spec: &JobSpec,
     output_path: &str,
     operation: Operation,
     activation_unit: &str,
+    profile_already_set: bool,
 ) -> Result<Vec<RemoteCommand>> {
     if spec.system == SystemType::SystemManager {
         if operation == Operation::Boot {
@@ -357,37 +548,28 @@ fn activation_commands(
                 spec.hostname
             );
         }
-        return Ok(vec![
-            root_command(
+        let mut commands = Vec::with_capacity(2);
+        if !profile_already_set {
+            commands.push(root_command(
                 spec,
                 &format!("{output_path}/bin/register-profile"),
                 Vec::new(),
-            ),
-            root_command(
-                spec,
-                "systemd-run",
-                vec![
-                    "--unit".to_owned(),
-                    activation_unit.to_owned(),
-                    "--remain-after-exit".to_owned(),
-                    "--property=Type=oneshot".to_owned(),
-                    "--".to_owned(),
-                    format!("{output_path}/bin/activate"),
-                ],
-            ),
-        ]);
+            ));
+        }
+        commands.push(root_command(
+            spec,
+            "systemd-run",
+            vec![
+                "--unit".to_owned(),
+                activation_unit.to_owned(),
+                "--remain-after-exit".to_owned(),
+                "--property=Type=oneshot".to_owned(),
+                "--".to_owned(),
+                format!("{output_path}/bin/activate"),
+            ],
+        ));
+        return Ok(commands);
     }
-
-    let update_profile = root_command(
-        spec,
-        "/run/current-system/sw/bin/nix-env",
-        vec![
-            "-p".to_owned(),
-            "/nix/var/nix/profiles/system".to_owned(),
-            "--set".to_owned(),
-            output_path.to_owned(),
-        ],
-    );
 
     let activate = match (spec.system, operation) {
         (SystemType::SystemManager, _) => unreachable!("system-manager handled above"),
@@ -420,7 +602,22 @@ fn activation_commands(
         ),
     };
 
-    Ok(vec![update_profile, activate])
+    let mut commands = Vec::with_capacity(2);
+    if !profile_already_set {
+        commands.push(root_command(
+            spec,
+            "/run/current-system/sw/bin/nix-env",
+            vec![
+                "-p".to_owned(),
+                "/nix/var/nix/profiles/system".to_owned(),
+                "--set".to_owned(),
+                output_path.to_owned(),
+            ],
+        ));
+    }
+    commands.push(activate);
+
+    Ok(commands)
 }
 
 fn join_shell_commands(commands: &[RemoteCommand]) -> String {
@@ -599,13 +796,18 @@ mod tests {
     }
 
     #[test]
-    fn system_manager_registers_before_detached_activation() {
+    fn system_manager_registers_before_oneshot_activation() {
         for user in ["root", "deploy"] {
             let mut spec = job(user);
             spec.system = SystemType::SystemManager;
-            let commands =
-                activation_commands(&spec, "/nix/store/profile", Operation::Switch, "test-unit")
-                    .unwrap();
+            let commands = activation_commands(
+                &spec,
+                "/nix/store/profile",
+                Operation::Switch,
+                "test-unit",
+                false,
+            )
+            .unwrap();
             let expected = [
                 vec!["/nix/store/profile/bin/register-profile"],
                 vec![
@@ -631,10 +833,35 @@ mod tests {
                 assert_eq!(actual, expected);
             }
             assert!(
-                activation_commands(&spec, "/nix/store/profile", Operation::Boot, "test-unit")
-                    .is_err()
+                activation_commands(
+                    &spec,
+                    "/nix/store/profile",
+                    Operation::Boot,
+                    "test-unit",
+                    false
+                )
+                .is_err()
             );
         }
+    }
+
+    #[test]
+    fn activation_commands_omits_profile_update_when_already_set() {
+        let spec = job("root");
+        let commands = activation_commands(
+            &spec,
+            "/nix/store/profile",
+            Operation::Switch,
+            "test-unit",
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(commands.len(), 1);
+        assert_eq!(
+            commands[0].program,
+            "/run/current-system/sw/bin/systemd-run"
+        );
     }
 
     #[test]
@@ -643,6 +870,35 @@ mod tests {
 
         assert_eq!(command.program, "sudo");
         assert_eq!(command.arguments, ["-n", "activate", "switch"]);
+    }
+
+    #[test]
+    fn shell_quote_handles_safe_and_special_arguments() {
+        assert_eq!(shell_quote("/nix/store/abc-nixos"), "/nix/store/abc-nixos");
+        assert_eq!(
+            shell_quote("--property=Type=oneshot"),
+            "--property=Type=oneshot"
+        );
+        assert_eq!(shell_quote("hello world"), "'hello world'");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn join_shell_commands_chains_with_and() {
+        let commands = activation_commands(
+            &job("root"),
+            "/nix/store/profile",
+            Operation::Switch,
+            "unit-1",
+            false,
+        )
+        .unwrap();
+        let joined = join_shell_commands(&commands);
+
+        assert_eq!(
+            joined,
+            "/run/current-system/sw/bin/nix-env -p /nix/var/nix/profiles/system --set /nix/store/profile && /run/current-system/sw/bin/systemd-run --unit unit-1 --remain-after-exit --property=Type=oneshot -- /nix/store/profile/bin/switch-to-configuration switch"
+        );
     }
 
     #[test]
@@ -667,6 +923,26 @@ mod tests {
 
         assert!(valid.contains("/nix/store/present"));
         assert!(!valid.contains("/nix/store/missing"));
+    }
+
+    #[test]
+    fn parse_nix_internal_event_decodes_build_start_and_stop() {
+        let start = parse_nix_internal_event(
+            r#"@nix {"action":"start","fields":["/nix/store/a.drv","",1,1],"id":42,"type":105}"#,
+        )
+        .unwrap();
+        assert_eq!(start.action, "start");
+        assert_eq!(start.id, Some(42));
+        assert_eq!(start.activity_type, Some(NIX_ACT_BUILD));
+        assert_eq!(
+            start.fields.first().and_then(serde_json::Value::as_str),
+            Some("/nix/store/a.drv")
+        );
+
+        let stop = parse_nix_internal_event(r#"@nix {"action":"stop","id":42}"#).unwrap();
+        assert_eq!(stop.action, "stop");
+        assert_eq!(stop.id, Some(42));
+        assert!(parse_nix_internal_event("plain stderr line").is_none());
     }
 
     #[test]
@@ -700,34 +976,6 @@ mod tests {
         let mapped = map_build_outputs(&drvs, positional).unwrap();
         assert_eq!(mapped["/nix/store/a.drv"], "/nix/store/a");
         assert_eq!(mapped["/nix/store/b.drv"], "/nix/store/b");
-    }
-
-    #[test]
-    fn shell_quote_handles_safe_and_special_arguments() {
-        assert_eq!(shell_quote("/nix/store/abc-nixos"), "/nix/store/abc-nixos");
-        assert_eq!(
-            shell_quote("--property=Type=oneshot"),
-            "--property=Type=oneshot"
-        );
-        assert_eq!(shell_quote("hello world"), "'hello world'");
-        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
-    }
-
-    #[test]
-    fn join_shell_commands_chains_with_and() {
-        let commands = activation_commands(
-            &job("root"),
-            "/nix/store/profile",
-            Operation::Switch,
-            "unit-1",
-        )
-        .unwrap();
-        let joined = join_shell_commands(&commands);
-
-        assert_eq!(
-            joined,
-            "/run/current-system/sw/bin/nix-env -p /nix/var/nix/profiles/system --set /nix/store/profile && /run/current-system/sw/bin/systemd-run --unit unit-1 --remain-after-exit --property=Type=oneshot -- /nix/store/profile/bin/switch-to-configuration switch"
-        );
     }
 
     #[test]

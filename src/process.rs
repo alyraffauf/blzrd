@@ -85,9 +85,119 @@ pub async fn run_streaming_stderr(
     Ok(())
 }
 
-/// Run `cmd args...` and deserialize the JSON output into a struct of type `T`.
-pub async fn run_json<T: DeserializeOwned>(cmd: &str, args: &[&str]) -> Result<T> {
-    run_json_with_env(cmd, args, &[]).await
+/// Run `cmd args...`, stream stderr lines to `on_stderr_line` as they arrive,
+/// and deserialize stdout as JSON into `T`.
+pub async fn run_json_streaming_stderr<T, OnLine>(
+    cmd: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    mut on_stderr_line: OnLine,
+) -> Result<T>
+where
+    T: DeserializeOwned,
+    OnLine: FnMut(&str),
+{
+    let display = format!("{} {}", cmd, args.join(" "));
+    log::debug!("$ {display}");
+
+    let mut child = Command::new(cmd)
+        .args(args)
+        .envs(envs.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("failed to spawn {display}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .with_context(|| format!("failed to capture stdout from {display}"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .with_context(|| format!("failed to capture stderr from {display}"))?;
+
+    let stdout_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).await?;
+        Ok::<Vec<u8>, std::io::Error>(bytes)
+    });
+
+    let mut stderr_reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    let mut stderr_tail = Vec::new();
+    let capture_debug = log::log_enabled!(log::Level::Debug);
+    let mut stderr_debug = String::new();
+
+    while stderr_reader
+        .read_until(b'\n', &mut line)
+        .await
+        .with_context(|| format!("failed to read stderr from {display}"))?
+        != 0
+    {
+        let message = String::from_utf8_lossy(&line);
+        let message = message.trim_end_matches(['\r', '\n']);
+        if !message.is_empty() {
+            on_stderr_line(message);
+            if capture_debug {
+                stderr_debug.push_str(message);
+                stderr_debug.push('\n');
+            }
+            if let Some(payload) = message.strip_prefix("@nix ") {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) {
+                    if value.get("action").and_then(serde_json::Value::as_str) == Some("msg") {
+                        if let Some(msg) = value.get("msg").and_then(serde_json::Value::as_str) {
+                            let trimmed = msg.trim();
+                            if !trimmed.is_empty() {
+                                if stderr_tail.len() >= 25 {
+                                    stderr_tail.remove(0);
+                                }
+                                stderr_tail.push(trimmed.to_owned());
+                            }
+                        }
+                    }
+                }
+            } else {
+                if stderr_tail.len() >= 25 {
+                    stderr_tail.remove(0);
+                }
+                stderr_tail.push(message.to_owned());
+            }
+        }
+        line.clear();
+    }
+
+    let status = child
+        .wait()
+        .await
+        .with_context(|| format!("failed waiting for {display}"))?;
+    let stdout_bytes = stdout_task
+        .await
+        .context("stdout reader task failed")?
+        .with_context(|| format!("failed to read stdout from {display}"))?;
+
+    if capture_debug {
+        let stdout_str = String::from_utf8_lossy(&stdout_bytes);
+        log_debug(&display, &stdout_str, &stderr_debug);
+    }
+
+    if !status.success() {
+        let detail = if stderr_tail.is_empty() {
+            let stdout_str = String::from_utf8_lossy(&stdout_bytes);
+            if stdout_str.trim().is_empty() {
+                status.to_string()
+            } else {
+                stdout_str.trim().to_owned()
+            }
+        } else {
+            stderr_tail.join("\n")
+        };
+        anyhow::bail!("{display} failed: {detail}");
+    }
+
+    serde_json::from_slice(&stdout_bytes).with_context(|| format!("invalid JSON from {display}"))
 }
 
 /// Run a command that emits one JSON value per line, streaming each parsed

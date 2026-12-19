@@ -27,7 +27,7 @@ pub async fn eval_deployments<OnJobCompleted>(
     mut on_job_completed: OnJobCompleted,
 ) -> Result<EvalResult>
 where
-    OnJobCompleted: FnMut(String),
+    OnJobCompleted: FnMut(&str, &JobSpec),
 {
     let flake_reference = format!("{cfg}#blzrd.nodes");
     let gc_roots_dir = gc_roots_dir()?;
@@ -58,8 +58,8 @@ where
             if unknown_skips.is_none() && !node_unknown_skips.is_empty() {
                 unknown_skips = Some(node_unknown_skips);
             }
-            jobs.insert(name.clone(), spec);
-            on_job_completed(name);
+            on_job_completed(&name, &spec);
+            jobs.insert(name, spec);
             Ok(())
         },
     )

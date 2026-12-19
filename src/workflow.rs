@@ -1,34 +1,60 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use futures::stream::{self, StreamExt};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 use crate::cli::CommonArgs;
 use crate::models::JobSpec;
-use crate::nix::{self, EvalResult};
+use crate::nix::{self, DeployOptions, EvalResult, PrewarmedTarget};
 use crate::op::{self, Operation};
 use crate::ssh::HostKeyPolicy;
 use crate::ui::Ui;
+
+struct PreCopyOutcome {
+    prewarmed: Option<PrewarmedTarget>,
+    copy_result: anyhow::Result<()>,
+    copied_or_skipped: bool,
+}
 
 /// Filter, validate, build, and deploy the jobs for the given operation.
 pub async fn run_deploy(
     operation: Operation,
     common: CommonArgs,
     evaluated: EvalResult,
+    mut prewarmed_targets: HashMap<String, JoinHandle<anyhow::Result<PrewarmedTarget>>>,
     ui: &Ui,
 ) -> anyhow::Result<()> {
-    let jobs = prepare_jobs(evaluated, &common, operation)?;
-    let host_key_policy = host_key_policy(&common);
-    let closures = build_closures(&jobs, &common, host_key_policy, ui).await?;
-    deploy_closures(
-        jobs,
-        closures,
-        common.parallel.max(1),
+    let jobs = match prepare_jobs(evaluated, &common, operation) {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            abort_handles(prewarmed_targets);
+            return Err(error);
+        }
+    };
+
+    // Abort any pre-warmed connections for nodes filtered out after evaluation.
+    prewarmed_targets.retain(|name, handle| {
+        if jobs.contains_key(name) {
+            true
+        } else {
+            handle.abort();
+            false
+        }
+    });
+
+    let options = DeployOptions {
         operation,
-        host_key_policy,
-        !common.no_substitute_on_destination,
-        ui,
-    )
-    .await
+        host_key_policy: host_key_policy(&common),
+        substitute_on_destination: !common.no_substitute_on_destination,
+    };
+    let parallelism = common.parallel.max(1);
+
+    let (closures, precopy_tasks) =
+        build_and_precopy(&jobs, &common, options, parallelism, prewarmed_targets, ui).await?;
+
+    deploy_closures(jobs, closures, precopy_tasks, parallelism, options, ui).await
 }
 
 fn prepare_jobs(
@@ -62,12 +88,17 @@ fn host_key_policy(common: &CommonArgs) -> HostKeyPolicy {
     }
 }
 
-async fn build_closures(
+async fn build_and_precopy(
     jobs: &HashMap<String, JobSpec>,
     common: &CommonArgs,
-    host_key_policy: HostKeyPolicy,
+    options: DeployOptions,
+    parallelism: usize,
+    mut prewarmed_targets: HashMap<String, JoinHandle<anyhow::Result<PrewarmedTarget>>>,
     ui: &Ui,
-) -> anyhow::Result<HashMap<String, String>> {
+) -> anyhow::Result<(
+    HashMap<String, String>,
+    HashMap<String, JoinHandle<PreCopyOutcome>>,
+)> {
     ui.start_section("Building");
     let ordered_jobs: Vec<(String, &JobSpec)> = sorted_job_names(jobs)
         .into_iter()
@@ -77,16 +108,78 @@ async fn build_closures(
         })
         .collect();
 
-    match nix::build_closures(&ordered_jobs, &common.build_host, host_key_policy, |name| {
-        ui.finish_job_success(name);
-    })
-    .await
-    {
+    let copy_semaphore = Arc::new(Semaphore::new(parallelism));
+    let mut precopy_tasks: HashMap<String, JoinHandle<PreCopyOutcome>> =
+        HashMap::with_capacity(jobs.len());
+
+    let build_result = nix::build_closures(
+        &ordered_jobs,
+        &common.build_host,
+        options.host_key_policy,
+        |name, output_path| {
+            ui.finish_job_success(name);
+
+            let Some(spec) = jobs.get(name) else {
+                return;
+            };
+            let target = spec.target();
+            let output_path = output_path.to_owned();
+            let prewarm_handle = prewarmed_targets.remove(name);
+            let semaphore = Arc::clone(&copy_semaphore);
+
+            // Start copying the closure to `/nix/store` on the target immediately
+            // while remaining nodes finish building. Activation still waits for all
+            // builds to succeed.
+            precopy_tasks.insert(
+                name.to_owned(),
+                tokio::spawn(async move {
+                    let prewarmed = match prewarm_handle {
+                        Some(handle) => handle.await.ok().and_then(Result::ok),
+                        None => None,
+                    };
+
+                    let profile_already_set = prewarmed
+                        .as_ref()
+                        .and_then(|p| p.current_profile.as_deref())
+                        .is_some_and(|current| current == output_path);
+
+                    if profile_already_set {
+                        return PreCopyOutcome {
+                            prewarmed,
+                            copy_result: Ok(()),
+                            copied_or_skipped: true,
+                        };
+                    }
+
+                    let _permit = semaphore.acquire().await.ok();
+                    let copy_result = nix::copy_closure(
+                        &output_path,
+                        &target,
+                        options.host_key_policy,
+                        options.substitute_on_destination,
+                        |_| {},
+                    )
+                    .await;
+                    let copied_or_skipped = copy_result.is_ok();
+                    PreCopyOutcome {
+                        prewarmed,
+                        copy_result,
+                        copied_or_skipped,
+                    }
+                }),
+            );
+        },
+    )
+    .await;
+
+    match build_result {
         Ok(closures) => {
             ui.finish_section_success();
-            Ok(closures)
+            Ok((closures, precopy_tasks))
         }
         Err(error) => {
+            abort_handles(precopy_tasks);
+            abort_handles(prewarmed_targets);
             ui.finish_section_failure();
             Err(error)
         }
@@ -96,10 +189,9 @@ async fn build_closures(
 async fn deploy_closures(
     jobs: HashMap<String, JobSpec>,
     closures: HashMap<String, String>,
+    mut precopy_tasks: HashMap<String, JoinHandle<PreCopyOutcome>>,
     parallelism: usize,
-    operation: Operation,
-    host_key_policy: HostKeyPolicy,
-    substitute_on_destination: bool,
+    options: DeployOptions,
     ui: &Ui,
 ) -> anyhow::Result<()> {
     ui.start_section("Deploying");
@@ -108,19 +200,43 @@ async fn deploy_closures(
     let results = stream::iter(jobs)
         .map(|(name, spec)| {
             let closure = closures[&name].clone();
+            let precopy = precopy_tasks.remove(&name);
             async move {
                 let label = deployment_label(&name, &spec);
-                let result = nix::deploy_closure(
-                    &spec,
-                    &closure,
-                    operation,
-                    host_key_policy,
-                    substitute_on_destination,
-                    |message| {
-                        ui.report_job_progress(&label, message);
-                    },
-                )
+                let result = async {
+                    let (prewarmed, already_copied) = match precopy {
+                        Some(handle) => {
+                            if !handle.is_finished() {
+                                ui.report_job_progress(&label, "Copying closure");
+                            }
+                            let outcome = handle
+                                .await
+                                .map_err(|err| anyhow::anyhow!("copy task panicked: {err}"))?;
+                            if let Err(error) = outcome.copy_result {
+                                if let Some(prewarmed) = outcome.prewarmed {
+                                    prewarmed.connection.close().await;
+                                }
+                                return Err(error);
+                            }
+                            (outcome.prewarmed, outcome.copied_or_skipped)
+                        }
+                        None => (None, false),
+                    };
+
+                    nix::deploy_closure(
+                        &spec,
+                        &closure,
+                        options,
+                        prewarmed,
+                        already_copied,
+                        |message| {
+                            ui.report_job_progress(&label, message);
+                        },
+                    )
+                    .await
+                }
                 .await;
+
                 match &result {
                     Ok(()) => ui.finish_job_success(&label),
                     Err(error) => ui.finish_job_failure(&label, format_args!("{error:#}")),
@@ -139,6 +255,12 @@ async fn deploy_closures(
 
     ui.finish_section_success();
     Ok(())
+}
+
+fn abort_handles<T>(handles: HashMap<String, JoinHandle<T>>) {
+    for handle in handles.into_values() {
+        handle.abort();
+    }
 }
 
 fn sorted_job_names(jobs: &HashMap<String, JobSpec>) -> Vec<String> {

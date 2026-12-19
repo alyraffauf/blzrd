@@ -95,6 +95,13 @@ impl Connection {
         self.run_once(program, args).await
     }
 
+    /// Run a remote command over the multiplexed session.
+    pub async fn run(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>> {
+        self.run_once(program, args)
+            .await
+            .map_err(RunError::into_anyhow)
+    }
+
     /// Run a remote command, reconnecting once if the underlying SSH transport dropped
     /// (for example, when activation restarts `sshd`).
     pub async fn run_reconnecting(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>> {
