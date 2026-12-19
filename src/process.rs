@@ -8,7 +8,7 @@ pub async fn run_with_env(cmd: &str, args: &[&str], envs: &[(&str, &str)]) -> Re
     let display = format!("{} {}", cmd, args.join(" "));
 
     let mut command = Command::new(cmd);
-    command.args(args);
+    command.args(args).kill_on_drop(true);
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -18,17 +18,20 @@ pub async fn run_with_env(cmd: &str, args: &[&str], envs: &[(&str, &str)]) -> Re
         .await
         .with_context(|| format!("failed to spawn {display}"))?;
 
-    let std_out = String::from_utf8_lossy(&output.stdout).into_owned();
-    let std_err = String::from_utf8_lossy(&output.stderr).into_owned();
     let was_success = output.status.success();
 
-    log_debug(&display, &std_out, &std_err);
+    if log::log_enabled!(log::Level::Debug) {
+        let std_out = String::from_utf8_lossy(&output.stdout);
+        let std_err = String::from_utf8_lossy(&output.stderr);
+        log_debug(&display, &std_out, &std_err);
+    }
 
     if !was_success {
+        let std_err = String::from_utf8_lossy(&output.stderr);
         let detail = if std_err.trim().is_empty() {
-            &std_out
+            String::from_utf8_lossy(&output.stdout)
         } else {
-            &std_err
+            std_err
         };
         anyhow::bail!("{display} failed: {}", detail.trim());
     }
@@ -87,24 +90,22 @@ pub async fn run_json<T: DeserializeOwned>(cmd: &str, args: &[&str]) -> Result<T
     run_json_with_env(cmd, args, &[]).await
 }
 
-/// Run a command that emits one JSON value per line, notifying the caller as
-/// each value becomes available.
-pub async fn run_json_lines<T, OnLine>(
-    cmd: &str,
-    args: &[&str],
-    mut on_line: OnLine,
-) -> Result<Vec<T>>
+/// Run a command that emits one JSON value per line, streaming each parsed
+/// value to `on_line` as soon as it arrives.
+pub async fn run_json_lines<T, OnLine>(cmd: &str, args: &[&str], mut on_line: OnLine) -> Result<()>
 where
     T: DeserializeOwned,
-    OnLine: FnMut(&T),
+    OnLine: FnMut(T) -> Result<()>,
 {
     let display = format!("{} {}", cmd, args.join(" "));
 
     let mut command = Command::new(cmd);
     command
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to spawn {display}"))?;
@@ -123,9 +124,9 @@ where
         Ok::<String, std::io::Error>(text)
     });
 
+    let capture_stdout = log::log_enabled!(log::Level::Debug);
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut stdout_text = String::new();
-    let mut values = Vec::new();
     while let Some(line) = stdout_lines
         .next_line()
         .await
@@ -135,12 +136,13 @@ where
             continue;
         }
 
-        stdout_text.push_str(&line);
-        stdout_text.push('\n');
+        if capture_stdout {
+            stdout_text.push_str(&line);
+            stdout_text.push('\n');
+        }
         let value: T = serde_json::from_str(&line)
             .with_context(|| format!("invalid JSON from {display}: {line}"))?;
-        on_line(&value);
-        values.push(value);
+        on_line(value)?;
     }
 
     let status = child
@@ -152,7 +154,9 @@ where
         .context("stderr reader task failed")?
         .with_context(|| format!("failed to read stderr from {display}"))?;
 
-    log_debug(&display, &stdout_text, &stderr_text);
+    if capture_stdout {
+        log_debug(&display, &stdout_text, &stderr_text);
+    }
 
     if !status.success() {
         let detail = if stderr_text.trim().is_empty() {
@@ -163,7 +167,7 @@ where
         anyhow::bail!("{display} failed: {}", detail.trim());
     }
 
-    Ok(values)
+    Ok(())
 }
 
 pub async fn run_json_with_env<T: DeserializeOwned>(

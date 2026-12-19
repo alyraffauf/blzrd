@@ -22,12 +22,16 @@ async fn main() -> anyhow::Result<()> {
     let (op, common) = args.command.into_deploy();
 
     ui.start_section("Evaluating");
-    let eval_result = nix::eval_deployments(&args.flake, &common.nodes, |name| {
-        ui.finish_job_success(&name)
-    })
+    let eval_result = nix::eval_deployments(
+        &args.flake,
+        &common.nodes,
+        &common.skip,
+        common.eval_workers,
+        |name| ui.finish_job_success(&name),
+    )
     .await;
 
-    let jobs = match eval_result {
+    let evaluated = match eval_result {
         Ok(result) => {
             ui.finish_section_success();
             result
@@ -39,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    match workflow::run_deploy(op, common, jobs, &ui).await {
+    match workflow::run_deploy(op, common, evaluated, &ui).await {
         Ok(()) => ui.finalize_success(),
         Err(error) => {
             ui.finalize_failure();

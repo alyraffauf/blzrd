@@ -65,9 +65,12 @@ pub struct NixEvalJobsResult {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NodeMetadata {
     pub hostname: Option<String>,
     pub user: Option<String>,
     #[serde(rename = "type")]
     pub type_name: Option<String>,
+    #[serde(default)]
+    pub unknown_skips: Vec<String>,
 }

@@ -5,7 +5,7 @@ use futures::stream::{self, StreamExt};
 
 use crate::cli::CommonArgs;
 use crate::models::JobSpec;
-use crate::nix;
+use crate::nix::{self, EvalResult};
 use crate::op::{self, Operation};
 use crate::ssh::HostKeyPolicy;
 use crate::ui::Ui;
@@ -14,10 +14,10 @@ use crate::ui::Ui;
 pub async fn run_deploy(
     operation: Operation,
     common: CommonArgs,
-    jobs: HashMap<String, JobSpec>,
+    evaluated: EvalResult,
     ui: &Ui,
 ) -> anyhow::Result<()> {
-    let jobs = prepare_jobs(jobs, &common, operation)?;
+    let jobs = prepare_jobs(evaluated, &common, operation)?;
     let host_key_policy = host_key_policy(&common);
     let closures = build_closures(&jobs, &common, host_key_policy, ui).await?;
     deploy_closures(
@@ -32,35 +32,17 @@ pub async fn run_deploy(
 }
 
 fn prepare_jobs(
-    jobs: HashMap<String, JobSpec>,
+    evaluated: EvalResult,
     common: &CommonArgs,
     operation: Operation,
 ) -> anyhow::Result<HashMap<String, JobSpec>> {
-    let (jobs, unknown_skips) = filter_jobs(jobs, common)?;
+    let EvalResult {
+        mut jobs,
+        unknown_skips,
+    } = evaluated;
+
     for name in unknown_skips {
         Ui::print_warning(format!("ignoring unknown node '{name}' in --skip"));
-    }
-
-    op::validate(&jobs, operation)?;
-    Ok(jobs)
-}
-
-/// Apply the `--skip` and `nodes` filters to the evaluated job map.
-fn filter_jobs(
-    mut jobs: HashMap<String, JobSpec>,
-    common: &CommonArgs,
-) -> anyhow::Result<(HashMap<String, JobSpec>, Vec<String>)> {
-    let unknown_skips = common
-        .skip
-        .iter()
-        .filter(|skip_name| !jobs.contains_key(*skip_name))
-        .cloned()
-        .collect();
-
-    for node_name in &common.nodes {
-        if !jobs.contains_key(node_name) {
-            anyhow::bail!("node '{node_name}' not found in flake");
-        }
     }
 
     jobs.retain(|name, _| !common.skip.iter().any(|skip_name| skip_name == name));
@@ -68,7 +50,8 @@ fn filter_jobs(
         jobs.retain(|name, _| common.nodes.iter().any(|node_name| node_name == name));
     }
 
-    Ok((jobs, unknown_skips))
+    op::validate(&jobs, operation)?;
+    Ok(jobs)
 }
 
 fn host_key_policy(common: &CommonArgs) -> HostKeyPolicy {

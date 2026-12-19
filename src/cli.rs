@@ -36,6 +36,10 @@ pub struct CommonArgs {
     /// Set simultaneous deployments.
     #[arg(long, default_value_t = 5)]
     pub parallel: usize,
+
+    /// Set number of parallel nix-eval-jobs evaluation workers (default: auto).
+    #[arg(long)]
+    pub eval_workers: Option<usize>,
 }
 
 #[derive(Subcommand, Debug)]
