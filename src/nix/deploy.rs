@@ -29,14 +29,14 @@ pub struct DeployOptions {
     pub substitute_on_destination: bool,
 }
 
-/// Pre-established SSH ControlMaster connection plus the target's active
+/// Pre-established SSH `ControlMaster` connection plus the target's active
 /// system profile store path (if readable).
 pub struct PrewarmedTarget {
     pub connection: Connection,
     pub current_profile: Option<String>,
 }
 
-/// Open an SSH ControlMaster to `spec.target()` and inspect its active system
+/// Open an SSH `ControlMaster` to `spec.target()` and inspect its active system
 /// profile symlink while evaluation/building are running.
 pub async fn prewarm_target(
     spec: &JobSpec,
@@ -416,85 +416,35 @@ pub async fn deploy_closure(
     already_copied: bool,
     mut report: impl FnMut(&str),
 ) -> Result<()> {
-    let DeployOptions {
-        operation,
-        host_key_policy,
-        substitute_on_destination,
-    } = options;
     let target = spec.target();
     let profile_already_set = prewarmed
         .as_ref()
         .and_then(|p| p.current_profile.as_deref())
         .is_some_and(|current| current == output_path);
-
     let need_copy = !already_copied && !profile_already_set;
 
-    let mut connection = match prewarmed {
-        Some(prewarmed) => {
-            if need_copy {
-                report("Copying closure");
-                copy_closure(
-                    output_path,
-                    &target,
-                    host_key_policy,
-                    substitute_on_destination,
-                    &mut report,
-                )
-                .await?;
-            }
-            prewarmed.connection
-        }
-        None => {
-            // Overlap SSH handshake with `nix copy` when strict host-key checking is active.
-            let ssh_connect_task =
-                (need_copy && host_key_policy == HostKeyPolicy::Strict).then(|| {
-                    let target = target.clone();
-                    tokio::spawn(async move { Connection::connect(&target, host_key_policy).await })
-                });
-
-            if need_copy {
-                report("Copying closure");
-                let copy_result = copy_closure(
-                    output_path,
-                    &target,
-                    host_key_policy,
-                    substitute_on_destination,
-                    &mut report,
-                )
-                .await;
-
-                if let Err(error) = copy_result {
-                    if let Some(handle) = ssh_connect_task {
-                        handle.abort();
-                    }
-                    return Err(error);
-                }
-            }
-
-            match ssh_connect_task {
-                Some(handle) => handle
-                    .await
-                    .context("SSH connection task panicked")?
-                    .with_context(|| format!("activation on {target}"))?,
-                None => Connection::connect(&target, host_key_policy)
-                    .await
-                    .with_context(|| format!("activation on {target}"))?,
-            }
-        }
-    };
+    let mut connection = connect_and_copy(
+        &target,
+        output_path,
+        options,
+        prewarmed,
+        need_copy,
+        &mut report,
+    )
+    .await?;
 
     report("Activating");
     let activation_unit = format!("blzrd-activate-{}", Uuid::new_v4().simple());
     let commands = activation_commands(
         spec,
         output_path,
-        operation,
+        options.operation,
         &activation_unit,
         profile_already_set,
     )?;
 
     let uses_systemd_unit = matches!(
-        (spec.system, operation),
+        (spec.system, options.operation),
         (
             SystemType::Nixos | SystemType::SystemManager,
             Operation::Switch
@@ -532,6 +482,67 @@ pub async fn deploy_closure(
 
     connection.close().await;
     activation_result
+}
+
+async fn connect_and_copy(
+    target: &str,
+    output_path: &str,
+    options: DeployOptions,
+    prewarmed: Option<PrewarmedTarget>,
+    need_copy: bool,
+    mut report: impl FnMut(&str),
+) -> Result<Connection> {
+    if let Some(prewarmed) = prewarmed {
+        if need_copy {
+            report("Copying closure");
+            copy_closure(
+                output_path,
+                target,
+                options.host_key_policy,
+                options.substitute_on_destination,
+                &mut report,
+            )
+            .await?;
+        }
+        return Ok(prewarmed.connection);
+    }
+
+    // Overlap SSH handshake with `nix copy` when strict host-key checking is active.
+    let ssh_connect_task =
+        (need_copy && options.host_key_policy == HostKeyPolicy::Strict).then(|| {
+            let target = target.to_owned();
+            tokio::spawn(async move { Connection::connect(&target, options.host_key_policy).await })
+        });
+
+    if need_copy {
+        report("Copying closure");
+        let copy_result = copy_closure(
+            output_path,
+            target,
+            options.host_key_policy,
+            options.substitute_on_destination,
+            &mut report,
+        )
+        .await;
+
+        if let Err(error) = copy_result {
+            if let Some(handle) = ssh_connect_task {
+                handle.abort();
+            }
+            return Err(error);
+        }
+    }
+
+    if let Some(handle) = ssh_connect_task {
+        handle
+            .await
+            .context("SSH connection task panicked")?
+            .with_context(|| format!("activation on {target}"))
+    } else {
+        Connection::connect(target, options.host_key_policy)
+            .await
+            .with_context(|| format!("activation on {target}"))
+    }
 }
 
 fn activation_commands(

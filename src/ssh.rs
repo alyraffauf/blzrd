@@ -45,7 +45,7 @@ impl RunError {
     }
 }
 
-/// Reusable multiplexed OpenSSH ControlMaster connection to a single target.
+/// Reusable multiplexed OpenSSH `ControlMaster` connection to a single target.
 pub struct Connection {
     target: String,
     host_key_policy: HostKeyPolicy,
@@ -121,7 +121,7 @@ impl Connection {
         }
     }
 
-    /// Close the underlying SSH ControlMaster cleanly.
+    /// Close the underlying SSH `ControlMaster` cleanly.
     pub async fn close(mut self) {
         self.drop_session().await;
     }

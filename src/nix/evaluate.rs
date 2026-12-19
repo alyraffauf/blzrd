@@ -76,14 +76,11 @@ fn resolve_eval_workers(
     selected_nodes: &[String],
     skipped_nodes: &[String],
 ) -> usize {
-    let base = match override_workers {
-        Some(workers) => workers.max(1),
-        None => {
-            let cpus = std::thread::available_parallelism()
-                .map(NonZeroUsize::get)
-                .unwrap_or(1);
-            default_eval_workers(cpus, available_ram_mib())
-        }
+    let base = if let Some(workers) = override_workers {
+        workers.max(1)
+    } else {
+        let cpus = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        default_eval_workers(cpus, available_ram_mib())
     };
 
     if selected_nodes.is_empty() {
@@ -360,7 +357,7 @@ mod tests {
 
         assert_eq!(metadata.hostname_or_name("jubilife"), "jubilife");
         assert_eq!(metadata.user(), "root");
-        assert!(metadata.unknown_skips.is_empty());
+        assert_eq!(metadata.unknown_skips, Vec::<String>::new());
     }
 
     #[test]
