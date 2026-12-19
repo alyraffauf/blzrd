@@ -435,7 +435,7 @@ pub async fn deploy_closure(
 
     report("Activating");
     let activation_unit = format!("blzrd-activate-{}", Uuid::new_v4().simple());
-    let commands = activation_commands(
+    let plan = activation_plan(
         spec,
         output_path,
         options.operation,
@@ -451,15 +451,12 @@ pub async fn deploy_closure(
         )
     );
 
-    let exec_result = match commands.as_slice() {
-        [single] => {
-            let args: Vec<_> = single.arguments.iter().map(String::as_str).collect();
-            connection.run_classified(&single.program, &args).await
+    let exec_result = match plan {
+        ActivationPlan::Single(command) => {
+            let args: Vec<_> = command.arguments.iter().map(String::as_str).collect();
+            connection.run_classified(&command.program, &args).await
         }
-        many => {
-            let script = join_shell_commands(many);
-            connection.run_shell_classified(&script).await
-        }
+        ActivationPlan::Shell(script) => connection.run_shell_classified(&script).await,
     };
 
     let activation_result = match exec_result {
@@ -545,13 +542,19 @@ async fn connect_and_copy(
     }
 }
 
-fn activation_commands(
+#[derive(Debug, PartialEq, Eq)]
+enum ActivationPlan {
+    Single(RemoteCommand),
+    Shell(String),
+}
+
+fn activation_plan(
     spec: &JobSpec,
     output_path: &str,
     operation: Operation,
     activation_unit: &str,
     profile_already_set: bool,
-) -> Result<Vec<RemoteCommand>> {
+) -> Result<ActivationPlan> {
     if spec.system == SystemType::SystemManager {
         if operation == Operation::Boot {
             anyhow::bail!(
@@ -559,15 +562,7 @@ fn activation_commands(
                 spec.hostname
             );
         }
-        let mut commands = Vec::with_capacity(2);
-        if !profile_already_set {
-            commands.push(root_command(
-                spec,
-                &format!("{output_path}/bin/register-profile"),
-                Vec::new(),
-            ));
-        }
-        commands.push(root_command(
+        let activate = root_command(
             spec,
             "systemd-run",
             vec![
@@ -578,8 +573,18 @@ fn activation_commands(
                 "--".to_owned(),
                 format!("{output_path}/bin/activate"),
             ],
-        ));
-        return Ok(commands);
+        );
+        if profile_already_set {
+            return Ok(ActivationPlan::Single(activate));
+        }
+        let register = root_command(
+            spec,
+            &format!("{output_path}/bin/register-profile"),
+            Vec::new(),
+        );
+        return Ok(ActivationPlan::Shell(join_shell_commands(&[
+            register, activate,
+        ])));
     }
 
     let activate = match (spec.system, operation) {
@@ -613,34 +618,55 @@ fn activation_commands(
         ),
     };
 
-    let mut commands = Vec::with_capacity(2);
-    if !profile_already_set {
-        commands.push(root_command(
-            spec,
-            "/run/current-system/sw/bin/nix-env",
-            vec![
-                "-p".to_owned(),
-                "/nix/var/nix/profiles/system".to_owned(),
-                "--set".to_owned(),
-                output_path.to_owned(),
-            ],
-        ));
+    if profile_already_set {
+        return Ok(ActivationPlan::Single(activate));
     }
-    commands.push(activate);
 
-    Ok(commands)
+    Ok(ActivationPlan::Shell(profile_update_and_activate_script(
+        spec,
+        output_path,
+        &activate,
+    )))
+}
+
+/// Build a POSIX shell script that locates `nix-env` (supporting both
+/// `/run/current-system/sw/bin/nix-env` and Determinate Nix's
+/// `/nix/var/nix/profiles/default/bin/nix-env`), updates the system profile,
+/// and runs the activation command.
+fn profile_update_and_activate_script(
+    spec: &JobSpec,
+    output_path: &str,
+    activate: &RemoteCommand,
+) -> String {
+    let sudo_prefix = if spec.user == "root" { "" } else { "sudo -n " };
+    let quoted_output = shell_quote(output_path);
+    let activate_cmd = format_shell_command(activate);
+
+    format!(
+        "if [ -x /run/current-system/sw/bin/nix-env ]; then \
+            nix_env=/run/current-system/sw/bin/nix-env; \
+         elif [ -x /nix/var/nix/profiles/default/bin/nix-env ]; then \
+            nix_env=/nix/var/nix/profiles/default/bin/nix-env; \
+         else \
+            nix_env=nix-env; \
+         fi && \
+         {sudo_prefix}\"$nix_env\" -p /nix/var/nix/profiles/system --set {quoted_output} && \
+         {activate_cmd}"
+    )
+}
+
+fn format_shell_command(command: &RemoteCommand) -> String {
+    std::iter::once(command.program.as_str())
+        .chain(command.arguments.iter().map(String::as_str))
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn join_shell_commands(commands: &[RemoteCommand]) -> String {
     commands
         .iter()
-        .map(|command| {
-            std::iter::once(command.program.as_str())
-                .chain(command.arguments.iter().map(String::as_str))
-                .map(shell_quote)
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        .map(format_shell_command)
         .collect::<Vec<_>>()
         .join(" && ")
 }
@@ -761,6 +787,7 @@ fn nix_ssh_options(host_key_policy: HostKeyPolicy) -> String {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct RemoteCommand {
     program: String,
     arguments: Vec<String>,
@@ -811,7 +838,7 @@ mod tests {
         for user in ["root", "deploy"] {
             let mut spec = job(user);
             spec.system = SystemType::SystemManager;
-            let commands = activation_commands(
+            let plan = activation_plan(
                 &spec,
                 "/nix/store/profile",
                 Operation::Switch,
@@ -819,32 +846,15 @@ mod tests {
                 false,
             )
             .unwrap();
-            let expected = [
-                vec!["/nix/store/profile/bin/register-profile"],
-                vec![
-                    "systemd-run",
-                    "--unit",
-                    "test-unit",
-                    "--remain-after-exit",
-                    "--property=Type=oneshot",
-                    "--",
-                    "/nix/store/profile/bin/activate",
-                ],
-            ];
-            assert_eq!(commands.len(), expected.len());
-            for (command, expected) in commands.iter().zip(expected) {
-                let actual: Vec<_> = std::iter::once(command.program.as_str())
-                    .chain(command.arguments.iter().map(String::as_str))
-                    .collect();
-                let expected: Vec<_> = if user == "root" {
-                    expected
-                } else {
-                    [vec!["sudo", "-n"], expected].concat()
-                };
-                assert_eq!(actual, expected);
-            }
+            let prefix = if user == "root" { "" } else { "sudo -n " };
+            assert_eq!(
+                plan,
+                ActivationPlan::Shell(format!(
+                    "{prefix}/nix/store/profile/bin/register-profile && {prefix}systemd-run --unit test-unit --remain-after-exit --property=Type=oneshot -- /nix/store/profile/bin/activate"
+                ))
+            );
             assert!(
-                activation_commands(
+                activation_plan(
                     &spec,
                     "/nix/store/profile",
                     Operation::Boot,
@@ -857,9 +867,9 @@ mod tests {
     }
 
     #[test]
-    fn activation_commands_omits_profile_update_when_already_set() {
+    fn activation_plan_omits_profile_update_when_already_set() {
         let spec = job("root");
-        let commands = activation_commands(
+        let plan = activation_plan(
             &spec,
             "/nix/store/profile",
             Operation::Switch,
@@ -868,11 +878,45 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(commands.len(), 1);
         assert_eq!(
-            commands[0].program,
-            "/run/current-system/sw/bin/systemd-run"
+            plan,
+            ActivationPlan::Single(RemoteCommand {
+                program: "/run/current-system/sw/bin/systemd-run".to_owned(),
+                arguments: vec![
+                    "--unit".to_owned(),
+                    "test-unit".to_owned(),
+                    "--remain-after-exit".to_owned(),
+                    "--property=Type=oneshot".to_owned(),
+                    "--".to_owned(),
+                    "/nix/store/profile/bin/switch-to-configuration".to_owned(),
+                    "switch".to_owned(),
+                ],
+            })
         );
+    }
+
+    #[test]
+    fn darwin_activation_plan_falls_back_to_default_profile_nix_env() {
+        let mut spec = job("aly");
+        spec.system = SystemType::Darwin;
+        let plan = activation_plan(
+            &spec,
+            "/nix/store/darwin-system",
+            Operation::Switch,
+            "unused-unit",
+            false,
+        )
+        .unwrap();
+
+        let ActivationPlan::Shell(script) = plan else {
+            panic!("expected shell activation plan");
+        };
+        assert!(script.contains("/run/current-system/sw/bin/nix-env"));
+        assert!(script.contains("/nix/var/nix/profiles/default/bin/nix-env"));
+        assert!(script.contains(
+            "sudo -n \"$nix_env\" -p /nix/var/nix/profiles/system --set /nix/store/darwin-system"
+        ));
+        assert!(script.ends_with("&& sudo -n /nix/store/darwin-system/activate"));
     }
 
     #[test]
@@ -895,8 +939,8 @@ mod tests {
     }
 
     #[test]
-    fn join_shell_commands_chains_with_and() {
-        let commands = activation_commands(
+    fn nixos_activation_plan_resolves_nix_env_and_chains_systemd_run() {
+        let plan = activation_plan(
             &job("root"),
             "/nix/store/profile",
             Operation::Switch,
@@ -904,12 +948,15 @@ mod tests {
             false,
         )
         .unwrap();
-        let joined = join_shell_commands(&commands);
 
-        assert_eq!(
-            joined,
-            "/run/current-system/sw/bin/nix-env -p /nix/var/nix/profiles/system --set /nix/store/profile && /run/current-system/sw/bin/systemd-run --unit unit-1 --remain-after-exit --property=Type=oneshot -- /nix/store/profile/bin/switch-to-configuration switch"
-        );
+        let ActivationPlan::Shell(script) = plan else {
+            panic!("expected shell activation plan");
+        };
+        assert!(script.contains("/run/current-system/sw/bin/nix-env"));
+        assert!(script.contains("/nix/var/nix/profiles/default/bin/nix-env"));
+        assert!(script.contains(
+            "\"$nix_env\" -p /nix/var/nix/profiles/system --set /nix/store/profile && /run/current-system/sw/bin/systemd-run --unit unit-1 --remain-after-exit --property=Type=oneshot -- /nix/store/profile/bin/switch-to-configuration switch"
+        ));
     }
 
     #[test]

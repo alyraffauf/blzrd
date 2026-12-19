@@ -62,15 +62,15 @@ impl Connection {
         })
     }
 
-    /// Run a pre-escaped remote shell command string, returning whether any
-    /// error was an SSH transport drop or a remote command failure.
+    /// Run a POSIX shell script via `sh -c` over the multiplexed session, returning
+    /// whether any error was an SSH transport drop or a remote command failure.
     pub async fn run_shell_classified(&mut self, script: &str) -> Result<Vec<u8>, RunError> {
-        let display = format!("ssh {} {script}", self.target);
+        let display = format!("ssh {} sh -c {script}", self.target);
         self.ensure_connected().await?;
 
         let session = self.session.as_ref().expect("session initialized above");
         let output = match session
-            .raw_command(script)
+            .shell(script)
             .output()
             .await
             .with_context(|| format!("failed to run {display}"))
