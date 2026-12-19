@@ -9,7 +9,11 @@ use uuid::Uuid;
 use crate::models::{BuildResult, JobSpec, SystemType};
 use crate::op::Operation;
 use crate::process::{run_json, run_json_with_env, run_streaming_stderr, run_with_env};
-use crate::ssh::{HostKeyPolicy, run as run_ssh};
+use crate::ssh::{Connection, HostKeyPolicy};
+
+const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const ACTIVATION_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Build all job derivations in a single batched pass, skipping outputs that are
 /// already valid in the local Nix store.
@@ -231,70 +235,105 @@ pub async fn deploy_closure(
     output_path: &str,
     operation: Operation,
     host_key_policy: HostKeyPolicy,
+    substitute_on_destination: bool,
     mut report: impl FnMut(&str),
 ) -> Result<()> {
     let target = spec.target();
     report("Copying closure");
-    copy_closure(output_path, &target, host_key_policy, &mut report).await?;
+
+    // Overlap the SSH ControlMaster handshake with `nix copy` when host-key
+    // checking is strict (no writes to `known_hosts` to race on).
+    let ssh_connect_task = (host_key_policy == HostKeyPolicy::Strict).then(|| {
+        let target = target.clone();
+        tokio::spawn(async move { Connection::connect(&target, host_key_policy).await })
+    });
+
+    let copy_result = copy_closure(
+        output_path,
+        &target,
+        host_key_policy,
+        substitute_on_destination,
+        &mut report,
+    )
+    .await;
+
+    if let Err(error) = copy_result {
+        if let Some(handle) = ssh_connect_task {
+            handle.abort();
+        }
+        return Err(error);
+    }
+
+    let mut connection = match ssh_connect_task {
+        Some(handle) => handle
+            .await
+            .context("SSH connection task panicked")?
+            .with_context(|| format!("activation on {target}"))?,
+        None => Connection::connect(&target, host_key_policy)
+            .await
+            .with_context(|| format!("activation on {target}"))?,
+    };
 
     report("Activating");
     let activation_unit = format!("blzrd-activate-{}", Uuid::new_v4().simple());
     let commands = activation_commands(spec, output_path, operation, &activation_unit)?;
-    run_activation_commands(&target, &commands, host_key_policy).await?;
 
-    if matches!(
-        (spec.system, operation),
-        (
-            SystemType::Nixos | SystemType::SystemManager,
-            Operation::Switch
-        )
-    ) {
-        poll_activation(&target, &activation_unit, host_key_policy)
-            .await
-            .with_context(|| format!("activation on {target}"))?;
+    let activation_result = async {
+        run_activation_commands(&mut connection, &target, &commands).await?;
+
+        if matches!(
+            (spec.system, operation),
+            (
+                SystemType::Nixos | SystemType::SystemManager,
+                Operation::Switch
+            )
+        ) {
+            poll_activation(&mut connection, &target, &activation_unit)
+                .await
+                .with_context(|| format!("activation on {target}"))?;
+        }
+
+        Ok(())
     }
+    .await;
 
-    Ok(())
+    connection.close().await;
+    activation_result
 }
 
 async fn copy_closure(
     output_path: &str,
     target: &str,
     host_key_policy: HostKeyPolicy,
+    substitute_on_destination: bool,
     report: impl FnMut(&str),
 ) -> Result<()> {
     let nix_ssh_options = nix_ssh_options(host_key_policy);
     let nix_env = [("NIX_SSHOPTS", nix_ssh_options.as_str())];
     let remote_store = format!("ssh-ng://{target}");
 
-    run_streaming_stderr(
-        "nix",
-        &[
-            "copy",
-            "--log-format",
-            "raw",
-            "--to",
-            &remote_store,
-            output_path,
-            "--no-check-sigs",
-        ],
-        &nix_env,
-        report,
-    )
-    .await
-    .with_context(|| format!("copy to {target}"))?;
+    let mut args = vec!["copy", "--log-format", "raw"];
+    if substitute_on_destination {
+        args.push("--substitute-on-destination");
+    }
+    args.extend(["--to", &remote_store, output_path, "--no-check-sigs"]);
+
+    run_streaming_stderr("nix", &args, &nix_env, report)
+        .await
+        .with_context(|| format!("copy to {target}"))?;
 
     Ok(())
 }
 
 async fn run_activation_commands(
+    connection: &mut Connection,
     target: &str,
     commands: &[RemoteCommand],
-    host_key_policy: HostKeyPolicy,
 ) -> Result<()> {
     for command in commands {
         let args: Vec<_> = command.arguments.iter().map(String::as_str).collect();
-        run_ssh(target, &command.program, &args, host_key_policy)
+        connection
+            .run(&command.program, &args)
             .await
             .with_context(|| format!("activation on {target}"))?;
     }
@@ -381,16 +420,20 @@ fn activation_commands(
     Ok(vec![update_profile, activate])
 }
 
-async fn poll_activation(target: &str, unit: &str, host_key_policy: HostKeyPolicy) -> Result<()> {
-    let mut sleep_duration = Duration::from_secs(5);
-    let deadline = Instant::now() + Duration::from_mins(5);
+async fn poll_activation(connection: &mut Connection, target: &str, unit: &str) -> Result<()> {
+    let mut sleep_duration = INITIAL_POLL_INTERVAL;
+    let deadline = Instant::now() + ACTIVATION_TIMEOUT;
 
     loop {
         if Instant::now() >= deadline {
             anyhow::bail!("activation on {target}: timed out waiting for {unit} unit");
         }
 
-        let result = run_ssh(target, "systemctl", &["show", unit], host_key_policy)
+        let result = connection
+            .run_reconnecting(
+                "systemctl",
+                &["show", "-p", "SubState", "-p", "ExecMainStatus", unit],
+            )
             .await
             .ok();
         let (sub_state, exit_status) = result
@@ -413,7 +456,7 @@ async fn poll_activation(target: &str, unit: &str, host_key_policy: HostKeyPolic
             }
             _ => {
                 sleep(sleep_duration).await;
-                sleep_duration = (sleep_duration * 2).min(Duration::from_mins(1));
+                sleep_duration = (sleep_duration * 2).min(MAX_POLL_INTERVAL);
             }
         }
     }
@@ -595,5 +638,14 @@ mod tests {
         let mapped = map_build_outputs(&drvs, positional).unwrap();
         assert_eq!(mapped["/nix/store/a.drv"], "/nix/store/a");
         assert_eq!(mapped["/nix/store/b.drv"], "/nix/store/b");
+    }
+
+    #[test]
+    fn parse_systemd_state_extracts_sub_state_and_exit_status() {
+        let output = b"SubState=exited\nExecMainStatus=0\n";
+        assert_eq!(
+            parse_systemd_state(output),
+            (Some("exited".to_owned()), Some(0))
+        );
     }
 }

@@ -34,12 +34,16 @@ pub struct CommonArgs {
     pub accept_new_host_keys: bool,
 
     /// Set simultaneous deployments.
-    #[arg(long, default_value_t = 5)]
+    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(usize))]
     pub parallel: usize,
 
     /// Set number of parallel nix-eval-jobs evaluation workers (default: auto).
     #[arg(long)]
     pub eval_workers: Option<usize>,
+
+    /// Do not let target hosts fetch paths from their configured binary caches.
+    #[arg(long)]
+    pub no_substitute_on_destination: bool,
 }
 
 #[derive(Subcommand, Debug)]

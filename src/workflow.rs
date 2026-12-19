@@ -22,9 +22,10 @@ pub async fn run_deploy(
     deploy_closures(
         jobs,
         closures,
-        common.parallel,
+        common.parallel.max(1),
         operation,
         host_key_policy,
+        !common.no_substitute_on_destination,
         ui,
     )
     .await
@@ -98,6 +99,7 @@ async fn deploy_closures(
     parallelism: usize,
     operation: Operation,
     host_key_policy: HostKeyPolicy,
+    substitute_on_destination: bool,
     ui: &Ui,
 ) -> anyhow::Result<()> {
     ui.start_section("Deploying");
@@ -108,11 +110,17 @@ async fn deploy_closures(
             let closure = closures[&name].clone();
             async move {
                 let label = deployment_label(&name, &spec);
-                let result =
-                    nix::deploy_closure(&spec, &closure, operation, host_key_policy, |message| {
+                let result = nix::deploy_closure(
+                    &spec,
+                    &closure,
+                    operation,
+                    host_key_policy,
+                    substitute_on_destination,
+                    |message| {
                         ui.report_job_progress(&label, message);
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 match &result {
                     Ok(()) => ui.finish_job_success(&label),
                     Err(error) => ui.finish_job_failure(&label, format_args!("{error:#}")),

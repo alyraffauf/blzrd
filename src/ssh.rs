@@ -1,13 +1,14 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use openssh::{KnownHosts, SessionBuilder};
+use openssh::{KnownHosts, Session, SessionBuilder};
 
 use crate::process::log_debug;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SERVER_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostKeyPolicy {
     Strict,
     AcceptNew,
@@ -29,50 +30,136 @@ impl HostKeyPolicy {
     }
 }
 
-/// Run one remote command over a fresh SSH session.
-pub async fn run(
-    target: &str,
-    program: &str,
-    args: &[&str],
-    host_key_policy: HostKeyPolicy,
-) -> Result<Vec<u8>> {
-    let display = format!("ssh {target} {program} {}", args.join(" "));
+enum CommandError {
+    Transport(anyhow::Error),
+    RemoteFailure(anyhow::Error),
+}
 
+/// Reusable multiplexed OpenSSH ControlMaster connection to a single target.
+pub struct Connection {
+    target: String,
+    host_key_policy: HostKeyPolicy,
+    session: Option<Session>,
+}
+
+impl Connection {
+    pub async fn connect(target: &str, host_key_policy: HostKeyPolicy) -> Result<Self> {
+        let session = open_session(target, host_key_policy).await?;
+        Ok(Self {
+            target: target.to_owned(),
+            host_key_policy,
+            session: Some(session),
+        })
+    }
+
+    /// Run a remote command over the multiplexed session.
+    pub async fn run(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>> {
+        match self.run_once(program, args).await {
+            Ok(stdout) => Ok(stdout),
+            Err(CommandError::Transport(err) | CommandError::RemoteFailure(err)) => Err(err),
+        }
+    }
+
+    /// Run a remote command, reconnecting once if the underlying SSH transport dropped
+    /// (for example, when activation restarts `sshd`).
+    pub async fn run_reconnecting(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>> {
+        match self.run_once(program, args).await {
+            Ok(stdout) => Ok(stdout),
+            Err(CommandError::RemoteFailure(err)) => Err(err),
+            Err(CommandError::Transport(first_err)) => {
+                log::debug!(
+                    "SSH transport to {} dropped ({first_err:#}); reconnecting",
+                    self.target
+                );
+                self.drop_session().await;
+                match self.run_once(program, args).await {
+                    Ok(stdout) => Ok(stdout),
+                    Err(CommandError::Transport(err) | CommandError::RemoteFailure(err)) => {
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Close the underlying SSH ControlMaster cleanly.
+    pub async fn close(mut self) {
+        self.drop_session().await;
+    }
+
+    async fn drop_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            if let Err(error) = session.close().await {
+                log::debug!("failed to close SSH session to {}: {error}", self.target);
+            }
+        }
+    }
+
+    async fn run_once(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>, CommandError> {
+        let display = format!("ssh {} {program} {}", self.target, args.join(" "));
+
+        if self.session.is_none() {
+            let session = open_session(&self.target, self.host_key_policy)
+                .await
+                .map_err(CommandError::Transport)?;
+            self.session = Some(session);
+        }
+
+        let session = self.session.as_ref().expect("session initialized above");
+        let output = match session
+            .command(program)
+            .args(args)
+            .output()
+            .await
+            .with_context(|| format!("failed to run {display}"))
+        {
+            Ok(output) => output,
+            Err(error) => {
+                self.drop_session().await;
+                return Err(CommandError::Transport(error));
+            }
+        };
+
+        if log::log_enabled!(log::Level::Debug) {
+            let std_out = String::from_utf8_lossy(&output.stdout);
+            let std_err = String::from_utf8_lossy(&output.stderr);
+            log_debug(&display, &std_out, &std_err);
+        }
+
+        if !output.status.success() {
+            let std_err = String::from_utf8_lossy(&output.stderr);
+            let detail = if std_err.trim().is_empty() {
+                String::from_utf8_lossy(&output.stdout)
+            } else {
+                std_err
+            };
+            // OpenSSH exits 255 on transport/connection loss.
+            if output.status.code() == Some(255) {
+                self.drop_session().await;
+                return Err(CommandError::Transport(anyhow::anyhow!(
+                    "{display} failed: {}",
+                    detail.trim()
+                )));
+            }
+            return Err(CommandError::RemoteFailure(anyhow::anyhow!(
+                "{display} failed: {}",
+                detail.trim()
+            )));
+        }
+
+        Ok(output.stdout)
+    }
+}
+
+async fn open_session(target: &str, host_key_policy: HostKeyPolicy) -> Result<Session> {
     let mut builder = SessionBuilder::default();
     builder
         .known_hosts_check(host_key_policy.known_hosts())
-        .connect_timeout(CONNECT_TIMEOUT);
+        .connect_timeout(CONNECT_TIMEOUT)
+        .server_alive_interval(SERVER_ALIVE_INTERVAL);
 
-    let session = builder
+    builder
         .connect(target)
         .await
-        .with_context(|| format!("failed to connect to {target}"))?;
-
-    let output_result = session
-        .command(program)
-        .args(args)
-        .output()
-        .await
-        .with_context(|| format!("failed to run {display}"));
-
-    if let Err(error) = session.close().await {
-        log::debug!("failed to close SSH session to {target}: {error}");
-    }
-
-    let output = output_result?;
-
-    let std_out = String::from_utf8_lossy(&output.stdout).into_owned();
-    let std_err = String::from_utf8_lossy(&output.stderr).into_owned();
-    log_debug(&display, &std_out, &std_err);
-
-    if !output.status.success() {
-        let detail = if std_err.trim().is_empty() {
-            &std_out
-        } else {
-            &std_err
-        };
-        anyhow::bail!("{display} failed: {}", detail.trim());
-    }
-
-    Ok(output.stdout)
+        .with_context(|| format!("failed to connect to {target}"))
 }
