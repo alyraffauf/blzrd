@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -9,7 +10,7 @@ use uuid::Uuid;
 use crate::models::{BuildResult, JobSpec, SystemType};
 use crate::op::Operation;
 use crate::process::{run_json, run_json_with_env, run_streaming_stderr, run_with_env};
-use crate::ssh::{Connection, HostKeyPolicy};
+use crate::ssh::{Connection, HostKeyPolicy, RunError};
 
 const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -34,7 +35,7 @@ where
     let candidate_outputs: Vec<&str> = jobs
         .iter()
         .map(|(_, spec)| spec.out_path.as_str())
-        .filter(|path| !path.is_empty())
+        .filter(|path| !path.is_empty() && Path::new(path).exists())
         .collect();
     let existing_outputs = existing_local_store_paths(&candidate_outputs).await;
 
@@ -278,24 +279,42 @@ pub async fn deploy_closure(
     let activation_unit = format!("blzrd-activate-{}", Uuid::new_v4().simple());
     let commands = activation_commands(spec, output_path, operation, &activation_unit)?;
 
-    let activation_result = async {
-        run_activation_commands(&mut connection, &target, &commands).await?;
+    let uses_systemd_unit = matches!(
+        (spec.system, operation),
+        (
+            SystemType::Nixos | SystemType::SystemManager,
+            Operation::Switch
+        )
+    );
 
-        if matches!(
-            (spec.system, operation),
-            (
-                SystemType::Nixos | SystemType::SystemManager,
-                Operation::Switch
-            )
-        ) {
+    let exec_result = match commands.as_slice() {
+        [single] => {
+            let args: Vec<_> = single.arguments.iter().map(String::as_str).collect();
+            connection.run_classified(&single.program, &args).await
+        }
+        many => {
+            let script = join_shell_commands(many);
+            connection.run_shell_classified(&script).await
+        }
+    };
+
+    let activation_result = match exec_result {
+        Ok(_) => Ok(()),
+        Err(RunError::RemoteFailure(error)) => {
+            Err(error).with_context(|| format!("activation on {target}"))
+        }
+        Err(RunError::Transport(error)) if uses_systemd_unit => {
+            log::debug!(
+                "SSH transport to {target} dropped during activation ({error:#}); polling {activation_unit}"
+            );
             poll_activation(&mut connection, &target, &activation_unit)
                 .await
-                .with_context(|| format!("activation on {target}"))?;
+                .with_context(|| format!("activation on {target}"))
         }
-
-        Ok(())
-    }
-    .await;
+        Err(RunError::Transport(error)) => {
+            Err(error).with_context(|| format!("activation on {target}"))
+        }
+    };
 
     connection.close().await;
     activation_result
@@ -321,22 +340,6 @@ async fn copy_closure(
     run_streaming_stderr("nix", &args, &nix_env, report)
         .await
         .with_context(|| format!("copy to {target}"))?;
-
-    Ok(())
-}
-
-async fn run_activation_commands(
-    connection: &mut Connection,
-    target: &str,
-    commands: &[RemoteCommand],
-) -> Result<()> {
-    for command in commands {
-        let args: Vec<_> = command.arguments.iter().map(String::as_str).collect();
-        connection
-            .run(&command.program, &args)
-            .await
-            .with_context(|| format!("activation on {target}"))?;
-    }
 
     Ok(())
 }
@@ -367,7 +370,7 @@ fn activation_commands(
                     "--unit".to_owned(),
                     activation_unit.to_owned(),
                     "--remain-after-exit".to_owned(),
-                    "--no-block".to_owned(),
+                    "--property=Type=oneshot".to_owned(),
                     "--".to_owned(),
                     format!("{output_path}/bin/activate"),
                 ],
@@ -404,7 +407,7 @@ fn activation_commands(
                 "--unit".to_owned(),
                 activation_unit.to_owned(),
                 "--remain-after-exit".to_owned(),
-                "--no-block".to_owned(),
+                "--property=Type=oneshot".to_owned(),
                 "--".to_owned(),
                 format!("{output_path}/bin/switch-to-configuration"),
                 operation.to_string(),
@@ -420,9 +423,36 @@ fn activation_commands(
     Ok(vec![update_profile, activate])
 }
 
+fn join_shell_commands(commands: &[RemoteCommand]) -> String {
+    commands
+        .iter()
+        .map(|command| {
+            std::iter::once(command.program.as_str())
+                .chain(command.arguments.iter().map(String::as_str))
+                .map(shell_quote)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b':' | b'=')
+        })
+    {
+        return arg.to_owned();
+    }
+
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
 async fn poll_activation(connection: &mut Connection, target: &str, unit: &str) -> Result<()> {
     let mut sleep_duration = INITIAL_POLL_INTERVAL;
     let deadline = Instant::now() + ACTIVATION_TIMEOUT;
+    let mut not_found_count = 0u8;
 
     loop {
         if Instant::now() >= deadline {
@@ -432,29 +462,53 @@ async fn poll_activation(connection: &mut Connection, target: &str, unit: &str) 
         let result = connection
             .run_reconnecting(
                 "systemctl",
-                &["show", "-p", "SubState", "-p", "ExecMainStatus", unit],
+                &[
+                    "show",
+                    "-p",
+                    "LoadState",
+                    "-p",
+                    "SubState",
+                    "-p",
+                    "ExecMainStatus",
+                    unit,
+                ],
             )
             .await
             .ok();
-        let (sub_state, exit_status) = result
+        let state = result
             .as_deref()
             .map(parse_systemd_state)
             .unwrap_or_default();
 
-        match (sub_state.as_deref(), exit_status.unwrap_or(0)) {
-            (Some("exited"), 0) => break,
-            (Some("exited"), status) => {
+        match (
+            state.load_state.as_deref(),
+            state.sub_state.as_deref(),
+            state.exit_status.unwrap_or(0),
+        ) {
+            (_, Some("exited"), 0) => break,
+            (_, Some("exited"), status) => {
                 anyhow::bail!(
                     "activation on {target}: activation command exited with code {status}"
                 );
             }
-            (Some("failed"), _) => {
+            (_, Some("failed"), _) => {
                 anyhow::bail!(
                     "activation on {target}: unit failed (ExecMainStatus={})",
-                    exit_status.unwrap_or(-1)
+                    state.exit_status.unwrap_or(-1)
                 );
             }
+            (Some("not-found"), _, _) => {
+                not_found_count += 1;
+                if not_found_count >= 2 {
+                    anyhow::bail!(
+                        "activation on {target}: unit {unit} not found after SSH disconnect"
+                    );
+                }
+                sleep(sleep_duration).await;
+                sleep_duration = (sleep_duration * 2).min(MAX_POLL_INTERVAL);
+            }
             _ => {
+                not_found_count = 0;
                 sleep(sleep_duration).await;
                 sleep_duration = (sleep_duration * 2).min(MAX_POLL_INTERVAL);
             }
@@ -464,19 +518,27 @@ async fn poll_activation(connection: &mut Connection, target: &str, unit: &str) 
     Ok(())
 }
 
-fn parse_systemd_state(output: &[u8]) -> (Option<String>, Option<i32>) {
-    let mut sub_state = None;
-    let mut exit_status = None;
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SystemdState {
+    load_state: Option<String>,
+    sub_state: Option<String>,
+    exit_status: Option<i32>,
+}
+
+fn parse_systemd_state(output: &[u8]) -> SystemdState {
+    let mut state = SystemdState::default();
 
     for line in String::from_utf8_lossy(output).lines() {
-        if let Some(value) = line.strip_prefix("SubState=") {
-            sub_state = Some(value.trim().to_owned());
+        if let Some(value) = line.strip_prefix("LoadState=") {
+            state.load_state = Some(value.trim().to_owned());
+        } else if let Some(value) = line.strip_prefix("SubState=") {
+            state.sub_state = Some(value.trim().to_owned());
         } else if let Some(value) = line.strip_prefix("ExecMainStatus=") {
-            exit_status = value.trim().parse().ok();
+            state.exit_status = value.trim().parse().ok();
         }
     }
 
-    (sub_state, exit_status)
+    state
 }
 
 fn nix_ssh_options(host_key_policy: HostKeyPolicy) -> String {
@@ -551,7 +613,7 @@ mod tests {
                     "--unit",
                     "test-unit",
                     "--remain-after-exit",
-                    "--no-block",
+                    "--property=Type=oneshot",
                     "--",
                     "/nix/store/profile/bin/activate",
                 ],
@@ -641,11 +703,43 @@ mod tests {
     }
 
     #[test]
-    fn parse_systemd_state_extracts_sub_state_and_exit_status() {
-        let output = b"SubState=exited\nExecMainStatus=0\n";
+    fn shell_quote_handles_safe_and_special_arguments() {
+        assert_eq!(shell_quote("/nix/store/abc-nixos"), "/nix/store/abc-nixos");
+        assert_eq!(
+            shell_quote("--property=Type=oneshot"),
+            "--property=Type=oneshot"
+        );
+        assert_eq!(shell_quote("hello world"), "'hello world'");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn join_shell_commands_chains_with_and() {
+        let commands = activation_commands(
+            &job("root"),
+            "/nix/store/profile",
+            Operation::Switch,
+            "unit-1",
+        )
+        .unwrap();
+        let joined = join_shell_commands(&commands);
+
+        assert_eq!(
+            joined,
+            "/run/current-system/sw/bin/nix-env -p /nix/var/nix/profiles/system --set /nix/store/profile && /run/current-system/sw/bin/systemd-run --unit unit-1 --remain-after-exit --property=Type=oneshot -- /nix/store/profile/bin/switch-to-configuration switch"
+        );
+    }
+
+    #[test]
+    fn parse_systemd_state_extracts_load_sub_state_and_exit_status() {
+        let output = b"LoadState=loaded\nSubState=exited\nExecMainStatus=0\n";
         assert_eq!(
             parse_systemd_state(output),
-            (Some("exited".to_owned()), Some(0))
+            SystemdState {
+                load_state: Some("loaded".to_owned()),
+                sub_state: Some("exited".to_owned()),
+                exit_status: Some(0),
+            }
         );
     }
 }

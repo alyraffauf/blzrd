@@ -30,9 +30,19 @@ impl HostKeyPolicy {
     }
 }
 
-enum CommandError {
+/// Distinguishes SSH transport/connection loss from a non-zero remote exit code.
+#[derive(Debug)]
+pub enum RunError {
     Transport(anyhow::Error),
     RemoteFailure(anyhow::Error),
+}
+
+impl RunError {
+    pub fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Transport(err) | Self::RemoteFailure(err) => err,
+        }
+    }
 }
 
 /// Reusable multiplexed OpenSSH ControlMaster connection to a single target.
@@ -52,12 +62,37 @@ impl Connection {
         })
     }
 
-    /// Run a remote command over the multiplexed session.
-    pub async fn run(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>> {
-        match self.run_once(program, args).await {
-            Ok(stdout) => Ok(stdout),
-            Err(CommandError::Transport(err) | CommandError::RemoteFailure(err)) => Err(err),
-        }
+    /// Run a pre-escaped remote shell command string, returning whether any
+    /// error was an SSH transport drop or a remote command failure.
+    pub async fn run_shell_classified(&mut self, script: &str) -> Result<Vec<u8>, RunError> {
+        let display = format!("ssh {} {script}", self.target);
+        self.ensure_connected().await?;
+
+        let session = self.session.as_ref().expect("session initialized above");
+        let output = match session
+            .raw_command(script)
+            .output()
+            .await
+            .with_context(|| format!("failed to run {display}"))
+        {
+            Ok(output) => output,
+            Err(error) => {
+                self.drop_session().await;
+                return Err(RunError::Transport(error));
+            }
+        };
+
+        self.handle_output(&display, output).await
+    }
+
+    /// Run a remote command over the multiplexed session, returning whether any
+    /// error was an SSH transport drop or a remote command failure.
+    pub async fn run_classified(
+        &mut self,
+        program: &str,
+        args: &[&str],
+    ) -> Result<Vec<u8>, RunError> {
+        self.run_once(program, args).await
     }
 
     /// Run a remote command, reconnecting once if the underlying SSH transport dropped
@@ -65,19 +100,16 @@ impl Connection {
     pub async fn run_reconnecting(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>> {
         match self.run_once(program, args).await {
             Ok(stdout) => Ok(stdout),
-            Err(CommandError::RemoteFailure(err)) => Err(err),
-            Err(CommandError::Transport(first_err)) => {
+            Err(RunError::RemoteFailure(err)) => Err(err),
+            Err(RunError::Transport(first_err)) => {
                 log::debug!(
                     "SSH transport to {} dropped ({first_err:#}); reconnecting",
                     self.target
                 );
                 self.drop_session().await;
-                match self.run_once(program, args).await {
-                    Ok(stdout) => Ok(stdout),
-                    Err(CommandError::Transport(err) | CommandError::RemoteFailure(err)) => {
-                        Err(err)
-                    }
-                }
+                self.run_once(program, args)
+                    .await
+                    .map_err(RunError::into_anyhow)
             }
         }
     }
@@ -95,15 +127,19 @@ impl Connection {
         }
     }
 
-    async fn run_once(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>, CommandError> {
-        let display = format!("ssh {} {program} {}", self.target, args.join(" "));
-
+    async fn ensure_connected(&mut self) -> Result<(), RunError> {
         if self.session.is_none() {
             let session = open_session(&self.target, self.host_key_policy)
                 .await
-                .map_err(CommandError::Transport)?;
+                .map_err(RunError::Transport)?;
             self.session = Some(session);
         }
+        Ok(())
+    }
+
+    async fn run_once(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>, RunError> {
+        let display = format!("ssh {} {program} {}", self.target, args.join(" "));
+        self.ensure_connected().await?;
 
         let session = self.session.as_ref().expect("session initialized above");
         let output = match session
@@ -116,14 +152,22 @@ impl Connection {
             Ok(output) => output,
             Err(error) => {
                 self.drop_session().await;
-                return Err(CommandError::Transport(error));
+                return Err(RunError::Transport(error));
             }
         };
 
+        self.handle_output(&display, output).await
+    }
+
+    async fn handle_output(
+        &mut self,
+        display: &str,
+        output: std::process::Output,
+    ) -> Result<Vec<u8>, RunError> {
         if log::log_enabled!(log::Level::Debug) {
             let std_out = String::from_utf8_lossy(&output.stdout);
             let std_err = String::from_utf8_lossy(&output.stderr);
-            log_debug(&display, &std_out, &std_err);
+            log_debug(display, &std_out, &std_err);
         }
 
         if !output.status.success() {
@@ -136,12 +180,12 @@ impl Connection {
             // OpenSSH exits 255 on transport/connection loss.
             if output.status.code() == Some(255) {
                 self.drop_session().await;
-                return Err(CommandError::Transport(anyhow::anyhow!(
+                return Err(RunError::Transport(anyhow::anyhow!(
                     "{display} failed: {}",
                     detail.trim()
                 )));
             }
-            return Err(CommandError::RemoteFailure(anyhow::anyhow!(
+            return Err(RunError::RemoteFailure(anyhow::anyhow!(
                 "{display} failed: {}",
                 detail.trim()
             )));
