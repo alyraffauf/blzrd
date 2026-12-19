@@ -39,21 +39,34 @@ in {
       });
     };
 
-    checks.enable =
-      lib.mkEnableOption "the blzrd node flake check"
-      // {
-        default = true;
+    checks = {
+      enable =
+        lib.mkEnableOption "the blzrd node flake check"
+        // {
+          default = true;
+        };
+
+      validateOutputs = lib.mkOption {
+        default = false;
+        description = "Whether to evaluate matching-platform node outputs and verify they are derivations in checks.blzrd-nodes.";
+        type = lib.types.bool;
       };
+    };
   };
 
   config = {
     flake.blzrd.nodes = cfg.nodes;
 
-    perSystem = {pkgs, ...}:
+    perSystem = {
+      pkgs,
+      system,
+      ...
+    }:
       lib.mkIf cfg.checks.enable {
         checks.blzrd-nodes = blzrdLib.checkNodes {
-          inherit pkgs;
+          inherit pkgs system;
           inherit (cfg) nodes;
+          inherit (cfg.checks) validateOutputs;
         };
       };
   };

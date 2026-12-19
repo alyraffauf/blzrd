@@ -36,8 +36,17 @@ configuration:
 The module exposes `blzrd.nodes` as a flake output and adds
 `checks.<system>.blzrd-nodes`. The public node output stays lazy, so listing
 nodes or reading deployment metadata does not evaluate their system
-derivations. The check is enabled by default and performs full validation. To
-disable it:
+derivations. By default, the check validates node metadata (`user`, `hostname`,
+`type`, and presence of `output`) without forcing system derivations or their
+module assertion closures. To also verify that matching-platform node outputs
+evaluate to derivations (skipping `darwin` nodes on `*-linux` and
+`nixos`/`system-manager` nodes on `*-darwin`):
+
+```nix
+blzrd.checks.validateOutputs = true;
+```
+
+To disable the check altogether:
 
 ```nix
 blzrd.checks.enable = false;
@@ -79,12 +88,21 @@ Flakes that do not use flake-parts can use `inputs.blzrd.lib` directly:
 }
 ```
 
-The library provides three functions:
+The library provides five functions:
 
-- `validateNodes nodes` returns a list of validation error strings.
+- `validateNodes nodes` returns a list of validation error strings, including
+  checking that every node's `output` evaluates to a derivation.
+- `validateNodesWith { system ? null, validateOutputs ? true } nodes` validates
+  `nodes` with optional output evaluation (`validateOutputs`) and platform
+  filtering (`system`). When `validateOutputs` is `true`, `darwin` outputs are
+  skipped on `*-linux` systems and `nixos`/`system-manager` outputs are skipped
+  on `*-darwin` systems.
 - `assertValidNodes nodes` returns `nodes` or throws with all validation errors.
-- `checkNodes { pkgs, nodes }` returns a derivation suitable for
-  `checks.<system>.<name>`.
+- `assertValidNodesWith options nodes` asserts validity using `validateNodesWith`.
+- `checkNodes { pkgs, nodes, system ? pkgs.stdenv.hostPlatform.system, validateOutputs ? false }`
+  returns a derivation suitable for `checks.<system>.<name>`. By default it
+  validates node metadata and `output` presence without forcing derivations; set
+  `validateOutputs = true` to also validate matching-platform derivation outputs.
 
 Each node must provide a derivation-valued `output` and a non-empty `user`.
 `hostname` is optional and may be null; `type` is optional and may be null,

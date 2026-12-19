@@ -21,6 +21,7 @@
       ];
 
       imports = [
+        ./flake/checks.nix
         ./flake/devShells.nix
         ./flake/packages.nix
         ./flake/treefmt.nix
