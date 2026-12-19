@@ -218,9 +218,10 @@ fn job_spec_from_eval_result(result: NixEvalJobsResult) -> Result<(String, JobSp
         .outputs
         .as_ref()
         .with_context(|| format!("job {name}: missing outputs"))?;
-    outputs
+    let out_path = outputs
         .get("out")
-        .with_context(|| format!("job {name}: missing 'out' output"))?;
+        .with_context(|| format!("job {name}: missing 'out' output"))?
+        .clone();
 
     let metadata = result.extra_value.unwrap_or_default();
     let hostname = metadata.hostname_or_name(&name);
@@ -239,6 +240,7 @@ fn job_spec_from_eval_result(result: NixEvalJobsResult) -> Result<(String, JobSp
             system,
             user,
             drv_path,
+            out_path,
         },
         metadata.unknown_skips,
     ))
@@ -347,6 +349,7 @@ mod tests {
         assert_eq!(mauville.system, SystemType::Nixos);
         assert_eq!(mauville.user, "root");
         assert_eq!(mauville.drv_path, "/nix/store/mauville.drv");
+        assert_eq!(mauville.out_path, "/nix/store/mauville");
         assert_eq!(unknown_skips, ["ghost"]);
     }
 

@@ -1,6 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
@@ -9,73 +11,219 @@ use crate::op::Operation;
 use crate::process::{run_json, run_json_with_env, run_streaming_stderr, run_with_env};
 use crate::ssh::{HostKeyPolicy, run as run_ssh};
 
-/// Build a job's derivation and return the `out` store path.
-pub async fn build_closure(
-    spec: &JobSpec,
+/// Build all job derivations in a single batched pass, skipping outputs that are
+/// already valid in the local Nix store.
+pub async fn build_closures<OnJobBuilt>(
+    jobs: &[(String, &JobSpec)],
     build_host: &str,
     host_key_policy: HostKeyPolicy,
-) -> Result<String> {
-    let derivation = format!("{}^*", spec.drv_path);
-
-    if build_host == "localhost" {
-        return build_local_closure(&derivation).await;
+    mut on_job_built: OnJobBuilt,
+) -> Result<HashMap<String, String>>
+where
+    OnJobBuilt: FnMut(&str),
+{
+    let mut closures = HashMap::with_capacity(jobs.len());
+    if jobs.is_empty() {
+        return Ok(closures);
     }
 
-    build_remote_closure(&derivation, build_host, host_key_policy).await
+    let candidate_outputs: Vec<&str> = jobs
+        .iter()
+        .map(|(_, spec)| spec.out_path.as_str())
+        .filter(|path| !path.is_empty())
+        .collect();
+    let existing_outputs = existing_local_store_paths(&candidate_outputs).await;
+
+    let mut pending_jobs = Vec::new();
+    let mut unique_drvs = Vec::new();
+    let mut seen_drvs = HashSet::new();
+
+    for (name, spec) in jobs {
+        if !spec.out_path.is_empty() && existing_outputs.contains(&spec.out_path) {
+            closures.insert(name.clone(), spec.out_path.clone());
+            on_job_built(name);
+            continue;
+        }
+
+        if seen_drvs.insert(spec.drv_path.as_str()) {
+            unique_drvs.push(spec.drv_path.clone());
+        }
+        pending_jobs.push((name.as_str(), *spec));
+    }
+
+    if pending_jobs.is_empty() {
+        return Ok(closures);
+    }
+
+    let built_outputs = if build_host == "localhost" {
+        build_local_closures(&unique_drvs).await?
+    } else {
+        build_remote_closures(&unique_drvs, build_host, host_key_policy).await?
+    };
+
+    for (name, spec) in pending_jobs {
+        let output = built_outputs
+            .get(&spec.drv_path)
+            .with_context(|| format!("build result for {name} missing 'out' output"))?;
+        closures.insert(name.to_owned(), output.clone());
+        on_job_built(name);
+    }
+
+    Ok(closures)
 }
 
-async fn build_local_closure(derivation: &str) -> Result<String> {
-    let results: Vec<BuildResult> =
-        run_json("nix", &["build", "--no-link", "--json", derivation]).await?;
-    build_output_path(results)
+async fn existing_local_store_paths(paths: &[&str]) -> HashSet<String> {
+    if paths.is_empty() {
+        return HashSet::new();
+    }
+
+    let mut unique_paths = Vec::with_capacity(paths.len());
+    let mut seen = HashSet::with_capacity(paths.len());
+    for &path in paths {
+        if seen.insert(path) {
+            unique_paths.push(path);
+        }
+    }
+
+    let mut args = Vec::with_capacity(unique_paths.len() + 3);
+    args.extend(["path-info", "--offline", "--json"]);
+    args.extend(unique_paths);
+
+    match run_with_env("nix", &args, &[]).await {
+        Ok(stdout) => parse_valid_store_paths(&stdout).unwrap_or_default(),
+        Err(error) => {
+            log::debug!("local store path validity check skipped: {error:#}");
+            HashSet::new()
+        }
+    }
 }
 
-async fn build_remote_closure(
-    derivation: &str,
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PathInfoJson {
+    /// Modern Nix (`nix path-info --json`): map of store path to info object or `null`.
+    NixMap(HashMap<String, Option<serde_json::Value>>),
+    /// Lix (`nix path-info --json`): array of entries with `path` and optional `valid`.
+    LixList(Vec<LixPathInfoEntry>),
+}
+
+#[derive(Deserialize)]
+struct LixPathInfoEntry {
+    path: String,
+    #[serde(default = "default_true")]
+    valid: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn parse_valid_store_paths(json: &[u8]) -> Result<HashSet<String>> {
+    match serde_json::from_slice::<PathInfoJson>(json)? {
+        PathInfoJson::NixMap(map) => Ok(map
+            .into_iter()
+            .filter_map(|(path, info)| info.map(|_| path))
+            .collect()),
+        PathInfoJson::LixList(entries) => Ok(entries
+            .into_iter()
+            .filter_map(|entry| entry.valid.then_some(entry.path))
+            .collect()),
+    }
+}
+
+fn drv_out_installables(drv_paths: &[String]) -> Vec<String> {
+    drv_paths
+        .iter()
+        .map(|drv_path| format!("{drv_path}^out"))
+        .collect()
+}
+
+async fn build_local_closures(drv_paths: &[String]) -> Result<HashMap<String, String>> {
+    let installables = drv_out_installables(drv_paths);
+    let mut args = Vec::with_capacity(installables.len() + 3);
+    args.extend(["build", "--no-link", "--json"]);
+    args.extend(installables.iter().map(String::as_str));
+
+    let results: Vec<BuildResult> = run_json("nix", &args).await?;
+    map_build_outputs(drv_paths, results)
+}
+
+async fn build_remote_closures(
+    drv_paths: &[String],
     build_host: &str,
     host_key_policy: HostKeyPolicy,
-) -> Result<String> {
+) -> Result<HashMap<String, String>> {
     let store = format!("ssh-ng://{build_host}");
     let nix_ssh_options = nix_ssh_options(host_key_policy);
     let nix_env = [("NIX_SSHOPTS", nix_ssh_options.as_str())];
 
-    run_with_env("nix", &["copy", "--to", &store, derivation], &nix_env)
+    let mut copy_drvs_args = Vec::with_capacity(drv_paths.len() + 5);
+    copy_drvs_args.extend(["copy", "--derivation", "--no-check-sigs", "--to", &store]);
+    copy_drvs_args.extend(drv_paths.iter().map(String::as_str));
+
+    run_with_env("nix", &copy_drvs_args, &nix_env)
         .await
-        .with_context(|| format!("copy to {build_host}"))?;
+        .with_context(|| format!("copy derivations to {build_host}"))?;
 
-    let results: Vec<BuildResult> = run_json_with_env(
-        "nix",
-        &[
-            "build",
-            "--no-link",
-            "--json",
-            "--store",
-            &store,
-            derivation,
-        ],
-        &nix_env,
-    )
-    .await
-    .with_context(|| format!("build on {build_host}"))?;
-    let output = build_output_path(results)?;
+    let installables = drv_out_installables(drv_paths);
+    let mut build_args = Vec::with_capacity(installables.len() + 5);
+    build_args.extend(["build", "--no-link", "--json", "--store", &store]);
+    build_args.extend(installables.iter().map(String::as_str));
 
-    run_with_env(
-        "nix",
-        &["copy", "--from", &store, &output, "--no-check-sigs"],
-        &nix_env,
-    )
-    .await
-    .with_context(|| format!("copy from {build_host}"))?;
+    let results: Vec<BuildResult> = run_json_with_env("nix", &build_args, &nix_env)
+        .await
+        .with_context(|| format!("build on {build_host}"))?;
+    let outputs = map_build_outputs(drv_paths, results)?;
 
-    Ok(output)
+    let mut unique_outputs = Vec::with_capacity(outputs.len());
+    let mut seen_outputs = HashSet::with_capacity(outputs.len());
+    for drv_path in drv_paths {
+        let output = &outputs[drv_path];
+        if seen_outputs.insert(output.as_str()) {
+            unique_outputs.push(output.as_str());
+        }
+    }
+
+    let mut copy_outputs_args = Vec::with_capacity(unique_outputs.len() + 4);
+    copy_outputs_args.extend(["copy", "--from", &store, "--no-check-sigs"]);
+    copy_outputs_args.extend(unique_outputs);
+
+    run_with_env("nix", &copy_outputs_args, &nix_env)
+        .await
+        .with_context(|| format!("copy outputs from {build_host}"))?;
+
+    Ok(outputs)
 }
 
-fn build_output_path(results: Vec<BuildResult>) -> Result<String> {
-    results
-        .into_iter()
-        .next()
-        .and_then(|result| result.outputs.get("out").cloned())
-        .context("build result missing 'out' output")
+fn map_build_outputs(
+    drv_paths: &[String],
+    results: Vec<BuildResult>,
+) -> Result<HashMap<String, String>> {
+    let mut mapped = HashMap::with_capacity(drv_paths.len());
+
+    for (index, result) in results.into_iter().enumerate() {
+        let out = result
+            .outputs
+            .get("out")
+            .cloned()
+            .context("build result missing 'out' output")?;
+        let key = match result.drv_path {
+            Some(drv_path) => drv_path,
+            None => drv_paths
+                .get(index)
+                .cloned()
+                .context("build result count exceeded requested derivations")?,
+        };
+        mapped.insert(key, out);
+    }
+
+    for drv_path in drv_paths {
+        if !mapped.contains_key(drv_path) {
+            anyhow::bail!("build result missing entry for {drv_path}");
+        }
+    }
+
+    Ok(mapped)
 }
 
 pub async fn deploy_closure(
@@ -333,6 +481,7 @@ mod tests {
             system: SystemType::Nixos,
             user: user.to_owned(),
             drv_path: "/nix/store/example.drv".to_owned(),
+            out_path: "/nix/store/example".to_owned(),
         }
     }
 
@@ -389,5 +538,62 @@ mod tests {
 
         assert_eq!(command.program, "sudo");
         assert_eq!(command.arguments, ["-n", "activate", "switch"]);
+    }
+
+    #[test]
+    fn parse_valid_store_paths_handles_nix_map_format() {
+        let json = br#"{
+            "/nix/store/missing": null,
+            "/nix/store/present": {"narSize": 120}
+        }"#;
+        let valid = parse_valid_store_paths(json).unwrap();
+
+        assert!(valid.contains("/nix/store/present"));
+        assert!(!valid.contains("/nix/store/missing"));
+    }
+
+    #[test]
+    fn parse_valid_store_paths_handles_lix_array_format() {
+        let json = br#"[
+            {"path": "/nix/store/missing", "valid": false},
+            {"path": "/nix/store/present", "valid": true}
+        ]"#;
+        let valid = parse_valid_store_paths(json).unwrap();
+
+        assert!(valid.contains("/nix/store/present"));
+        assert!(!valid.contains("/nix/store/missing"));
+    }
+
+    #[test]
+    fn map_build_outputs_matches_by_drv_path_and_positional_fallback() {
+        let drvs = vec!["/nix/store/a.drv".to_owned(), "/nix/store/b.drv".to_owned()];
+        let results = vec![
+            BuildResult {
+                drv_path: Some("/nix/store/b.drv".to_owned()),
+                outputs: HashMap::from([("out".to_owned(), "/nix/store/b".to_owned())]),
+            },
+            BuildResult {
+                drv_path: Some("/nix/store/a.drv".to_owned()),
+                outputs: HashMap::from([("out".to_owned(), "/nix/store/a".to_owned())]),
+            },
+        ];
+
+        let mapped = map_build_outputs(&drvs, results).unwrap();
+        assert_eq!(mapped["/nix/store/a.drv"], "/nix/store/a");
+        assert_eq!(mapped["/nix/store/b.drv"], "/nix/store/b");
+
+        let positional = vec![
+            BuildResult {
+                drv_path: None,
+                outputs: HashMap::from([("out".to_owned(), "/nix/store/a".to_owned())]),
+            },
+            BuildResult {
+                drv_path: None,
+                outputs: HashMap::from([("out".to_owned(), "/nix/store/b".to_owned())]),
+            },
+        ];
+        let mapped = map_build_outputs(&drvs, positional).unwrap();
+        assert_eq!(mapped["/nix/store/a.drv"], "/nix/store/a");
+        assert_eq!(mapped["/nix/store/b.drv"], "/nix/store/b");
     }
 }

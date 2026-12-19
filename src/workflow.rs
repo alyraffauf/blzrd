@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use anyhow::Context;
 use futures::stream::{self, StreamExt};
 
 use crate::cli::CommonArgs;
@@ -69,26 +68,28 @@ async fn build_closures(
     ui: &Ui,
 ) -> anyhow::Result<HashMap<String, String>> {
     ui.start_section("Building");
-    let names = sorted_job_names(jobs);
+    let ordered_jobs: Vec<(String, &JobSpec)> = sorted_job_names(jobs)
+        .into_iter()
+        .map(|name| {
+            let spec = &jobs[&name];
+            (name, spec)
+        })
+        .collect();
 
-    let mut closures = HashMap::with_capacity(jobs.len());
-    for name in names {
-        let result = nix::build_closure(&jobs[&name], &common.build_host, host_key_policy).await;
-        match result {
-            Ok(closure) => {
-                ui.finish_job_success(&name);
-                closures.insert(name, closure);
-            }
-            Err(error) => {
-                ui.finish_job_failure(&name, &error);
-                ui.finish_section_failure();
-                return Err(error).context(format!("building {name}"));
-            }
+    match nix::build_closures(&ordered_jobs, &common.build_host, host_key_policy, |name| {
+        ui.finish_job_success(name);
+    })
+    .await
+    {
+        Ok(closures) => {
+            ui.finish_section_success();
+            Ok(closures)
+        }
+        Err(error) => {
+            ui.finish_section_failure();
+            Err(error)
         }
     }
-
-    ui.finish_section_success();
-    Ok(closures)
 }
 
 async fn deploy_closures(

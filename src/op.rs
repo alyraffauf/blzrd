@@ -44,6 +44,7 @@ mod tests {
             system,
             user: "deploy".into(),
             drv_path: "/nix/store/dummy-drv".into(),
+            out_path: "/nix/store/dummy-out".into(),
         }
     }
 

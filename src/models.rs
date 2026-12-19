@@ -36,6 +36,7 @@ pub struct JobSpec {
     pub system: SystemType,
     pub user: String,
     pub drv_path: String,
+    pub out_path: String,
 }
 
 impl JobSpec {
@@ -47,7 +48,9 @@ impl JobSpec {
 
 /// One entry from `nix build --json`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BuildResult {
+    pub drv_path: Option<String>,
     pub outputs: HashMap<String, String>,
 }
 
