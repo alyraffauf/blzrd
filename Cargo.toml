@@ -15,6 +15,7 @@ tokio = { version = "1", features = [
     "macros",
     "process",
     "io-util",
+    "signal",
     "sync",
     "time",
 ] }
@@ -27,3 +28,6 @@ log = "0.4"
 env_logger = "0.11"
 openssh = "0.11"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

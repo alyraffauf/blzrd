@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use tokio::time::{Instant, sleep};
+use tokio::time::{sleep, Instant};
 use uuid::Uuid;
 
 use crate::models::{BuildResult, JobSpec, SystemType};
@@ -13,6 +13,30 @@ use crate::process::{
     run_json_streaming_stderr, run_json_with_env, run_streaming_stderr, run_with_env,
 };
 use crate::ssh::{Connection, HostKeyPolicy, RunError};
+use crate::ui::progress::extract_store_name;
+
+/// Lifecycle events emitted while building closures.
+#[derive(Debug, Clone, Copy)]
+pub enum BuildLifecycle<'a> {
+    /// Output was already valid in the local Nix store.
+    Cached { name: &'a str, out_path: &'a str },
+    /// A target node's toplevel derivation or substitution started.
+    Started { name: &'a str, stage: &'a str },
+    /// Dependency build/fetch or remote build stage activity.
+    Activity(&'a str),
+    /// A target node's closure finished building.
+    Built { name: &'a str, out_path: &'a str },
+}
+
+/// Typed progress events emitted while copying and activating a closure on a target.
+#[derive(Debug, Clone, Copy)]
+pub enum DeployEvent<'a> {
+    CopyStarted,
+    CopyLine(&'a str),
+    Activating,
+    ActivationState(&'a str),
+    WaitingForHost,
+}
 
 const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -66,16 +90,16 @@ async fn query_current_profile(connection: &mut Connection, system: SystemType) 
 }
 
 /// Build all job derivations in a single batched pass, skipping outputs already
-/// valid in the local Nix store and streaming per-job completion callbacks as
-/// each derivation finishes.
-pub async fn build_closures<OnJobBuilt>(
+/// valid in the local Nix store and streaming per-job lifecycle callbacks as
+/// each derivation progresses and finishes.
+pub async fn build_closures<OnEvent>(
     jobs: &[(String, &JobSpec)],
     build_host: &str,
     host_key_policy: HostKeyPolicy,
-    mut on_job_built: OnJobBuilt,
+    mut on_event: OnEvent,
 ) -> Result<HashMap<String, String>>
 where
-    OnJobBuilt: FnMut(&str, &str),
+    OnEvent: FnMut(BuildLifecycle<'_>),
 {
     let mut closures = HashMap::with_capacity(jobs.len());
     if jobs.is_empty() {
@@ -97,7 +121,10 @@ where
     for (name, spec) in jobs {
         if !spec.out_path.is_empty() && existing_outputs.contains(&spec.out_path) {
             closures.insert(name.clone(), spec.out_path.clone());
-            on_job_built(name, &spec.out_path);
+            on_event(BuildLifecycle::Cached {
+                name,
+                out_path: &spec.out_path,
+            });
             continue;
         }
 
@@ -113,14 +140,17 @@ where
 
     let mut notified = HashSet::with_capacity(pending_jobs.len());
     let built_outputs = if build_host == "localhost" {
-        build_local_closures_streaming(&unique_drvs, &pending_jobs, |name, out_path| {
-            if notified.insert(name.to_owned()) {
-                on_job_built(name, out_path);
+        build_local_closures_streaming(&unique_drvs, &pending_jobs, |event| match event {
+            BuildLifecycle::Built { name, out_path } => {
+                if notified.insert(name.to_owned()) {
+                    on_event(BuildLifecycle::Built { name, out_path });
+                }
             }
+            other => on_event(other),
         })
         .await?
     } else {
-        build_remote_closures(&unique_drvs, build_host, host_key_policy).await?
+        build_remote_closures(&unique_drvs, build_host, host_key_policy, &mut on_event).await?
     };
 
     for (name, spec) in pending_jobs {
@@ -129,7 +159,10 @@ where
             .with_context(|| format!("build result for {name} missing 'out' output"))?;
         closures.insert(name.to_owned(), output.clone());
         if notified.insert(name.to_owned()) {
-            on_job_built(name, output);
+            on_event(BuildLifecycle::Built {
+                name,
+                out_path: output,
+            });
         }
     }
 
@@ -225,7 +258,7 @@ fn drv_out_installables(drv_paths: &[String]) -> Vec<String> {
 async fn build_local_closures_streaming(
     drv_paths: &[String],
     pending_jobs: &[(&str, &JobSpec)],
-    mut on_job_ready: impl FnMut(&str, &str),
+    mut on_event: impl FnMut(BuildLifecycle<'_>),
 ) -> Result<HashMap<String, String>> {
     let mut jobs_by_drv: HashMap<&str, Vec<(&str, &str)>> = HashMap::with_capacity(drv_paths.len());
     let mut jobs_by_out: HashMap<&str, Vec<(&str, &str)>> =
@@ -270,11 +303,33 @@ async fn build_local_closures_streaming(
                     return;
                 };
                 match event.activity_type {
-                    Some(NIX_ACT_BUILD) if jobs_by_drv.contains_key(path) => {
-                        active_activities.insert(id, TrackedActivity::Drv(path.to_owned()));
+                    Some(NIX_ACT_BUILD) => {
+                        if let Some(entries) = jobs_by_drv.get(path) {
+                            active_activities.insert(id, TrackedActivity::Drv(path.to_owned()));
+                            for &(name, _) in entries {
+                                on_event(BuildLifecycle::Started {
+                                    name,
+                                    stage: "building derivation",
+                                });
+                            }
+                        } else {
+                            let label = format!("building {}", extract_store_name(path));
+                            on_event(BuildLifecycle::Activity(&label));
+                        }
                     }
-                    Some(NIX_ACT_SUBSTITUTE) if jobs_by_out.contains_key(path) => {
-                        active_activities.insert(id, TrackedActivity::Out(path.to_owned()));
+                    Some(NIX_ACT_SUBSTITUTE) => {
+                        if let Some(entries) = jobs_by_out.get(path) {
+                            active_activities.insert(id, TrackedActivity::Out(path.to_owned()));
+                            for &(name, _) in entries {
+                                on_event(BuildLifecycle::Started {
+                                    name,
+                                    stage: "fetching from cache",
+                                });
+                            }
+                        } else {
+                            let label = format!("fetching {}", extract_store_name(path));
+                            on_event(BuildLifecycle::Activity(&label));
+                        }
                     }
                     _ => {}
                 }
@@ -290,7 +345,7 @@ async fn build_local_closures_streaming(
                 if let Some(entries) = ready_jobs {
                     for &(name, out_path) in entries {
                         if Path::new(out_path).exists() {
-                            on_job_ready(name, out_path);
+                            on_event(BuildLifecycle::Built { name, out_path });
                         }
                     }
                 }
@@ -307,11 +362,14 @@ async fn build_remote_closures(
     drv_paths: &[String],
     build_host: &str,
     host_key_policy: HostKeyPolicy,
+    on_event: &mut impl FnMut(BuildLifecycle<'_>),
 ) -> Result<HashMap<String, String>> {
     let store = format!("ssh-ng://{build_host}");
     let nix_ssh_options = nix_ssh_options(host_key_policy);
     let nix_env = [("NIX_SSHOPTS", nix_ssh_options.as_str())];
 
+    let copy_drvs_label = format!("copying derivations → {build_host}");
+    on_event(BuildLifecycle::Activity(&copy_drvs_label));
     let mut copy_drvs_args = Vec::with_capacity(drv_paths.len() + 5);
     copy_drvs_args.extend(["copy", "--derivation", "--no-check-sigs", "--to", &store]);
     copy_drvs_args.extend(drv_paths.iter().map(String::as_str));
@@ -320,6 +378,8 @@ async fn build_remote_closures(
         .await
         .with_context(|| format!("copy derivations to {build_host}"))?;
 
+    let build_label = format!("building on {build_host}");
+    on_event(BuildLifecycle::Activity(&build_label));
     let installables = drv_out_installables(drv_paths);
     let mut build_args = Vec::with_capacity(installables.len() + 5);
     build_args.extend(["build", "--no-link", "--json", "--store", &store]);
@@ -330,6 +390,8 @@ async fn build_remote_closures(
         .with_context(|| format!("build on {build_host}"))?;
     let outputs = map_build_outputs(drv_paths, results)?;
 
+    let copy_outputs_label = format!("fetching outputs ← {build_host}");
+    on_event(BuildLifecycle::Activity(&copy_outputs_label));
     let mut unique_outputs = Vec::with_capacity(outputs.len());
     let mut seen_outputs = HashSet::with_capacity(outputs.len());
     for drv_path in drv_paths {
@@ -414,7 +476,7 @@ pub async fn deploy_closure(
     options: DeployOptions,
     prewarmed: Option<PrewarmedTarget>,
     already_copied: bool,
-    mut report: impl FnMut(&str),
+    mut report: impl FnMut(DeployEvent<'_>),
 ) -> Result<()> {
     let target = spec.target();
     let profile_already_set = prewarmed
@@ -433,7 +495,7 @@ pub async fn deploy_closure(
     )
     .await?;
 
-    report("Activating");
+    report(DeployEvent::Activating);
     let activation_unit = format!("blzrd-activate-{}", Uuid::new_v4().simple());
     let plan = activation_plan(
         spec,
@@ -468,7 +530,7 @@ pub async fn deploy_closure(
             log::debug!(
                 "SSH transport to {target} dropped during activation ({error:#}); polling {activation_unit}"
             );
-            poll_activation(&mut connection, &target, &activation_unit)
+            poll_activation(&mut connection, &target, &activation_unit, &mut report)
                 .await
                 .with_context(|| format!("activation on {target}"))
         }
@@ -487,17 +549,17 @@ async fn connect_and_copy(
     options: DeployOptions,
     prewarmed: Option<PrewarmedTarget>,
     need_copy: bool,
-    mut report: impl FnMut(&str),
+    report: &mut impl FnMut(DeployEvent<'_>),
 ) -> Result<Connection> {
     if let Some(prewarmed) = prewarmed {
         if need_copy {
-            report("Copying closure");
+            report(DeployEvent::CopyStarted);
             copy_closure(
                 output_path,
                 target,
                 options.host_key_policy,
                 options.substitute_on_destination,
-                &mut report,
+                |line| report(DeployEvent::CopyLine(line)),
             )
             .await?;
         }
@@ -512,13 +574,13 @@ async fn connect_and_copy(
         });
 
     if need_copy {
-        report("Copying closure");
+        report(DeployEvent::CopyStarted);
         let copy_result = copy_closure(
             output_path,
             target,
             options.host_key_policy,
             options.substitute_on_destination,
-            &mut report,
+            |line| report(DeployEvent::CopyLine(line)),
         )
         .await;
 
@@ -683,7 +745,12 @@ fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
-async fn poll_activation(connection: &mut Connection, target: &str, unit: &str) -> Result<()> {
+async fn poll_activation(
+    connection: &mut Connection,
+    target: &str,
+    unit: &str,
+    report: &mut impl FnMut(DeployEvent<'_>),
+) -> Result<()> {
     let mut sleep_duration = INITIAL_POLL_INTERVAL;
     let deadline = Instant::now() + ACTIVATION_TIMEOUT;
     let mut not_found_count = 0u8;
@@ -738,11 +805,17 @@ async fn poll_activation(connection: &mut Connection, target: &str, unit: &str) 
                         "activation on {target}: unit {unit} not found after SSH disconnect"
                     );
                 }
+                report(DeployEvent::WaitingForHost);
                 sleep(sleep_duration).await;
                 sleep_duration = (sleep_duration * 2).min(MAX_POLL_INTERVAL);
             }
-            _ => {
+            (_, sub_state, _) => {
                 not_found_count = 0;
+                if let Some(sub) = sub_state.filter(|value| !value.is_empty()) {
+                    report(DeployEvent::ActivationState(sub));
+                } else {
+                    report(DeployEvent::WaitingForHost);
+                }
                 sleep(sleep_duration).await;
                 sleep_duration = (sleep_duration * 2).min(MAX_POLL_INTERVAL);
             }
@@ -853,16 +926,14 @@ mod tests {
                     "{prefix}/nix/store/profile/bin/register-profile && {prefix}systemd-run --unit test-unit --remain-after-exit --property=Type=oneshot -- /nix/store/profile/bin/activate"
                 ))
             );
-            assert!(
-                activation_plan(
-                    &spec,
-                    "/nix/store/profile",
-                    Operation::Boot,
-                    "test-unit",
-                    false
-                )
-                .is_err()
-            );
+            assert!(activation_plan(
+                &spec,
+                "/nix/store/profile",
+                Operation::Boot,
+                "test-unit",
+                false
+            )
+            .is_err());
         }
     }
 

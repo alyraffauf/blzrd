@@ -1,10 +1,22 @@
+use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Args, Parser, Subcommand};
 
 use crate::op::Operation;
 
+pub const DEFAULT_PARALLEL: usize = 16;
+
+const CLI_STYLES: Styles = Styles::styled()
+    .header(AnsiColor::BrightCyan.on_default().effects(Effects::BOLD))
+    .usage(AnsiColor::BrightCyan.on_default().effects(Effects::BOLD))
+    .literal(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+    .placeholder(AnsiColor::BrightBlue.on_default())
+    .valid(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .invalid(AnsiColor::Red.on_default().effects(Effects::BOLD))
+    .error(AnsiColor::Red.on_default().effects(Effects::BOLD));
+
 /// Blazing fast fleet deployments for NixOS, nix-darwin, and system-manager.
 #[derive(Parser, Debug)]
-#[command(name = "blzrd", author, version, about)]
+#[command(name = "blzrd", author, version, about, styles = CLI_STYLES)]
 pub struct Cli {
     /// Flake URL or path (e.g. `github:alyraffauf/infra` or `.`).
     #[arg(short, long, env = "FLAKE", default_value = ".", global = true)]
@@ -34,7 +46,7 @@ pub struct CommonArgs {
     pub accept_new_host_keys: bool,
 
     /// Set simultaneous deployments.
-    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(usize))]
+    #[arg(long, default_value_t = DEFAULT_PARALLEL, value_parser = clap::value_parser!(usize))]
     pub parallel: usize,
 
     /// Set number of parallel nix-eval-jobs evaluation workers (default: auto).
