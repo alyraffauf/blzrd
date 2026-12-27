@@ -2,6 +2,7 @@ mod deploy;
 mod evaluate;
 
 pub use deploy::{
-    DeployOptions, PrewarmedTarget, build_closures, copy_closure, deploy_closure, prewarm_target,
+    build_closures, copy_closure, deploy_closure, prewarm_target, BuildLifecycle, DeployEvent,
+    DeployOptions, PrewarmedTarget,
 };
-pub use evaluate::{EvalResult, eval_deployments};
+pub use evaluate::{eval_deployments, EvalResult};
