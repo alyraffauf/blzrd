@@ -165,7 +165,15 @@ pub async fn run_deploy(
     mut prewarmed_targets: HashMap<String, JoinHandle<anyhow::Result<PrewarmedTarget>>>,
     ui: &Ui,
 ) -> Result<usize, RunError> {
-    let jobs = match prepare_jobs(evaluated, &common, operation, ui) {
+    let EvalResult {
+        jobs,
+        unknown_skips,
+        // Keep evaluated `.drv` GC roots alive until deploy returns.
+        gc_roots: _gc_roots,
+    } = evaluated;
+
+    report_unknown_skips(&unknown_skips, ui);
+    let jobs = match prepare_jobs(jobs, &common, operation) {
         Ok(jobs) => jobs,
         Err(error) => {
             abort_handles(prewarmed_targets);
@@ -223,24 +231,22 @@ pub async fn run_deploy(
     Ok(total)
 }
 
-fn prepare_jobs(
-    evaluated: EvalResult,
-    common: &CommonArgs,
-    operation: Operation,
-    ui: &Ui,
-) -> anyhow::Result<HashMap<String, JobSpec>> {
-    let EvalResult {
-        mut jobs,
-        unknown_skips,
-    } = evaluated;
-
-    if !unknown_skips.is_empty() {
-        for name in unknown_skips {
-            ui.print_warning(format!("ignoring unknown node '{name}' in --skip"));
-        }
-        ui.print_blank_line();
+fn report_unknown_skips(unknown_skips: &[String], ui: &Ui) {
+    if unknown_skips.is_empty() {
+        return;
     }
 
+    for name in unknown_skips {
+        ui.print_warning(format!("ignoring unknown node '{name}' in --skip"));
+    }
+    ui.print_blank_line();
+}
+
+fn prepare_jobs(
+    mut jobs: HashMap<String, JobSpec>,
+    common: &CommonArgs,
+    operation: Operation,
+) -> anyhow::Result<HashMap<String, JobSpec>> {
     jobs.retain(|name, _| !common.skip.iter().any(|skip_name| skip_name == name));
     if !common.nodes.is_empty() {
         jobs.retain(|name, _| common.nodes.iter().any(|node_name| node_name == name));

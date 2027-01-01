@@ -1,8 +1,11 @@
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use uuid::Uuid;
 
 use crate::models::{JobSpec, NixEvalJobsResult, NodeMetadata, SystemType};
 use crate::process::run_json_lines;
@@ -10,12 +13,44 @@ use crate::process::run_json_lines;
 const SELECT_METADATA: &str = "output: output.blzrdMetadata";
 const MIB_PER_EVAL_WORKER: u64 = 2048;
 const NON_LINUX_DEFAULT_MAX_WORKERS: usize = 8;
+const RUN_DIR_PREFIX: &str = "run-";
+const STAGING_DIR_PREFIX: &str = ".staging-";
+const LOCK_FILE_NAME: &str = ".lock";
+const UNLOCKED_ORPHAN_GRACE_PERIOD: Duration = Duration::from_secs(60);
 
-/// Evaluated deployment specs plus any unknown `--skip` node names.
+/// Owns a per-run Nix GC roots directory and removes it on drop.
+#[derive(Debug)]
+#[must_use]
+pub struct GcRootsGuard {
+    path: PathBuf,
+    // Held until after `Drop::drop` removes `path` so concurrent `blzrd` runs
+    // never reclaim an active run directory regardless of run duration.
+    _lock: File,
+}
+
+impl GcRootsGuard {
+    /// Return the path of this run's GC roots directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for GcRootsGuard {
+    fn drop(&mut self) {
+        // Any leftover recreated by a dying eval worker on Ctrl+C is reclaimed
+        // on the next startup.
+        remove_gc_roots_dir(&self.path);
+    }
+}
+
+/// Evaluated deployment specs, any unknown `--skip` node names, and the
+/// per-run GC roots guard that keeps evaluated `.drv`s alive until dropped.
 #[derive(Debug)]
 pub struct EvalResult {
     pub jobs: HashMap<String, JobSpec>,
     pub unknown_skips: Vec<String>,
+    pub gc_roots: GcRootsGuard,
 }
 
 /// Evaluate the flake's `blzrd.nodes` in parallel and stream completed jobs.
@@ -30,8 +65,13 @@ where
     OnJobCompleted: FnMut(&str, &JobSpec),
 {
     let flake_reference = format!("{cfg}#blzrd.nodes");
-    let gc_roots_dir = gc_roots_dir()?;
-    let gc_roots_dir_str = gc_roots_dir.to_string_lossy().into_owned();
+    let gc_roots = prepare_gc_roots_dir(&gc_roots_base_dir()?)?;
+    let gc_roots_dir_str = gc_roots.path().to_str().with_context(|| {
+        format!(
+            "gc-roots dir path is not valid UTF-8: {}",
+            gc_roots.path().display()
+        )
+    })?;
     let deployment_selector = deployment_selector(selected_nodes, skipped_nodes);
     let workers = resolve_eval_workers(eval_workers, selected_nodes, skipped_nodes).to_string();
 
@@ -44,7 +84,7 @@ where
             "--workers",
             &workers,
             "--gc-roots-dir",
-            &gc_roots_dir_str,
+            gc_roots_dir_str,
             "--force-recurse",
             "--flake",
             &flake_reference,
@@ -68,6 +108,7 @@ where
     Ok(EvalResult {
         jobs,
         unknown_skips: unknown_skips.unwrap_or_default(),
+        gc_roots,
     })
 }
 
@@ -180,21 +221,227 @@ else
     )
 }
 
-fn gc_roots_dir() -> Result<PathBuf> {
-    let cache_home = std::env::var("XDG_CACHE_HOME")
-        .ok()
-        .filter(|path| !path.is_empty())
-        .unwrap_or_else(|| {
-            let home =
-                std::env::var("HOME").expect("HOME must be set if XDG_CACHE_HOME is not set");
-            format!("{home}/.cache")
-        });
-    let gc_roots_dir = PathBuf::from(cache_home).join("blzrd");
+fn gc_roots_base_dir() -> Result<PathBuf> {
+    // Per the XDG Base Directory spec, ignore relative XDG_CACHE_HOME values
+    // (relative paths also break Nix indirect GC root targets).
+    let cache_home = if let Some(path) =
+        std::env::var_os("XDG_CACHE_HOME").filter(|path| Path::new(path).is_absolute())
+    {
+        PathBuf::from(path)
+    } else {
+        let home = std::env::var_os("HOME")
+            .filter(|path| !path.is_empty())
+            .context("HOME must be set if XDG_CACHE_HOME is not set")?;
+        PathBuf::from(home).join(".cache")
+    };
+    Ok(cache_home.join("blzrd"))
+}
 
-    std::fs::create_dir_all(&gc_roots_dir)
-        .with_context(|| format!("failed to create gc-roots dir {}", gc_roots_dir.display()))?;
+fn ensure_gc_roots_base_dir(base_dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(base_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!(
+                "refusing to use symlink as gc-roots dir: {}",
+                base_dir.display()
+            );
+        }
+        Ok(metadata) if !metadata.file_type().is_dir() => {
+            anyhow::bail!(
+                "gc-roots path exists and is not a directory: {}",
+                base_dir.display()
+            );
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(base_dir)
+                .with_context(|| format!("failed to create gc-roots dir {}", base_dir.display()))
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to inspect gc-roots dir {}", base_dir.display())),
+    }
+}
 
-    Ok(gc_roots_dir)
+fn prepare_gc_roots_dir(base_dir: &Path) -> Result<GcRootsGuard> {
+    prepare_gc_roots_dir_at(base_dir, SystemTime::now())
+}
+
+fn prepare_gc_roots_dir_at(base_dir: &Path, now: SystemTime) -> Result<GcRootsGuard> {
+    ensure_gc_roots_base_dir(base_dir)?;
+    cleanup_stale_gc_roots(base_dir, now);
+
+    let run_id = format!("{}-{}", std::process::id(), Uuid::new_v4().simple());
+    let staging_dir = base_dir.join(format!("{STAGING_DIR_PREFIX}{run_id}"));
+    let run_dir = base_dir.join(format!("{RUN_DIR_PREFIX}{run_id}"));
+
+    std::fs::create_dir(&staging_dir)
+        .with_context(|| format!("failed to create gc-roots dir {}", staging_dir.display()))?;
+
+    let lock = match lock_and_publish_run_dir(&staging_dir, &run_dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            remove_gc_roots_dir(&staging_dir);
+            return Err(error);
+        }
+    };
+
+    Ok(GcRootsGuard {
+        path: run_dir,
+        _lock: lock,
+    })
+}
+
+fn lock_and_publish_run_dir(staging_dir: &Path, run_dir: &Path) -> Result<File> {
+    let lock_path = staging_dir.join(LOCK_FILE_NAME);
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .with_context(|| format!("failed to create gc-roots lock {}", lock_path.display()))?;
+    lock_file
+        .try_lock()
+        .map_err(|error| anyhow::anyhow!("failed to lock {}: {error}", lock_path.display()))?;
+    // Publish the directory only after the exclusive lock is held so concurrent
+    // startups never observe an unlocked run directory.
+    std::fs::rename(staging_dir, run_dir).with_context(|| {
+        format!(
+            "failed to publish gc-roots dir {} -> {}",
+            staging_dir.display(),
+            run_dir.display()
+        )
+    })?;
+    Ok(lock_file)
+}
+
+fn cleanup_stale_gc_roots(base_dir: &Path, now: SystemTime) {
+    let entries = match std::fs::read_dir(base_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::warn!(
+                "failed to read gc-roots dir {} for stale cleanup: {error}",
+                base_dir.display()
+            );
+            return;
+        }
+    };
+
+    for entry in entries.flatten() {
+        cleanup_stale_entry(&entry, now);
+    }
+}
+
+fn cleanup_stale_entry(entry: &std::fs::DirEntry, now: SystemTime) {
+    let Ok(file_type) = entry.file_type() else {
+        return;
+    };
+    let path = entry.path();
+
+    // Unlink legacy top-level Nix store symlinks (including dangling ones)
+    // without following them or touching unrelated symlinks.
+    if file_type.is_symlink() {
+        if is_legacy_nix_gc_root_symlink(&path) {
+            remove_stale_symlink(&path);
+        }
+        return;
+    }
+
+    if !file_type.is_dir() {
+        return;
+    }
+
+    let Ok(name) = entry.file_name().into_string() else {
+        return;
+    };
+    if !is_managed_run_dir_name(&name) {
+        return;
+    }
+
+    cleanup_stale_run_dir(&path, now);
+}
+
+fn cleanup_stale_run_dir(path: &Path, now: SystemTime) {
+    let lock_path = path.join(LOCK_FILE_NAME);
+    match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        Ok(lock_file) => match lock_file.try_lock() {
+            Ok(()) => {
+                remove_gc_roots_dir(path);
+                drop(lock_file);
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => {
+                log::warn!(
+                    "failed to lock stale gc-roots dir {}: {error}",
+                    path.display()
+                );
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A missing lock file can mean a concurrent guard is mid-Drop or an
+            // earlier crash/worker left a lockless dir behind. Reclaim it once
+            // it outlives the short grace period.
+            let modified = std::fs::metadata(path)
+                .ok()
+                .and_then(|meta| meta.modified().ok());
+            if is_older_than(modified, now, UNLOCKED_ORPHAN_GRACE_PERIOD) {
+                remove_gc_roots_dir(path);
+            }
+        }
+        Err(error) => {
+            log::warn!(
+                "failed to inspect gc-roots lock {}: {error}",
+                lock_path.display()
+            );
+        }
+    }
+}
+
+fn is_legacy_nix_gc_root_symlink(path: &Path) -> bool {
+    std::fs::read_link(path).is_ok_and(|target| target.starts_with("/nix/store"))
+}
+
+fn is_managed_run_dir_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(RUN_DIR_PREFIX)
+        .or_else(|| name.strip_prefix(STAGING_DIR_PREFIX))
+    else {
+        return false;
+    };
+    let Some((pid_str, uuid_hex)) = rest.split_once('-') else {
+        return false;
+    };
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return false;
+    };
+    pid > 0
+        && uuid_hex.len() == 32
+        && uuid_hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_older_than(modified: Option<SystemTime>, now: SystemTime, max_age: Duration) -> bool {
+    modified
+        .and_then(|timestamp| now.duration_since(timestamp).ok())
+        .is_some_and(|age| age >= max_age)
+}
+
+fn remove_stale_symlink(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            log::warn!(
+                "failed to remove stale gc-root symlink {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn remove_gc_roots_dir(path: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("failed to remove gc-roots dir {}: {error}", path.display());
+        }
+    }
 }
 
 fn job_spec_from_eval_result(result: NixEvalJobsResult) -> Result<(String, JobSpec, Vec<String>)> {
@@ -389,5 +636,203 @@ mod tests {
             1
         );
         assert_eq!(resolve_eval_workers(Some(8), &[], &[]), 8);
+    }
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "blzrd-test-{label}-{}-{}",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn create_symlink(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn is_managed_run_dir_name_requires_pid_and_hex_uuid() {
+        let valid_uuid = "0123456789abcdef0123456789abcdef";
+        assert!(is_managed_run_dir_name(&format!("run-1234-{valid_uuid}")));
+        assert!(is_managed_run_dir_name(&format!(
+            ".staging-1234-{valid_uuid}"
+        )));
+
+        assert!(!is_managed_run_dir_name(&format!("run-0-{valid_uuid}")));
+        assert!(!is_managed_run_dir_name("run-424242-backup"));
+        assert!(!is_managed_run_dir_name("run-1234-"));
+        assert!(!is_managed_run_dir_name("run-1234"));
+        assert!(!is_managed_run_dir_name(&format!("run-abc-{valid_uuid}")));
+        assert!(!is_managed_run_dir_name(&format!("run--1234-{valid_uuid}")));
+        assert!(!is_managed_run_dir_name(&format!(
+            "other-1234-{valid_uuid}"
+        )));
+        assert!(!is_managed_run_dir_name(
+            "run-1234-0123456789ABCDEF0123456789ABCDEF"
+        ));
+    }
+
+    #[test]
+    fn gc_roots_guard_removes_run_dir_and_symlinks_on_drop() {
+        let root = TestTempDir::new("drop");
+        let base_dir = root.path().join("blzrd");
+        let target_file = root.path().join("store-entry.drv");
+        std::fs::write(&target_file, b"drv").unwrap();
+
+        let guard = prepare_gc_roots_dir(&base_dir).unwrap();
+        let run_dir = guard.path().to_path_buf();
+        assert!(run_dir.starts_with(&base_dir));
+        assert!(run_dir.is_dir());
+
+        create_symlink(&target_file, &run_dir.join("valid.drv"));
+        create_symlink(
+            Path::new("/nix/store/missing.drv"),
+            &run_dir.join("dangling.drv"),
+        );
+
+        drop(guard);
+
+        assert!(!run_dir.exists());
+        assert!(base_dir.is_dir());
+        assert!(target_file.exists());
+    }
+
+    #[test]
+    fn prepare_gc_roots_rejects_symlink_base_dir() {
+        let root = TestTempDir::new("symlink-base");
+        let external_dir = root.path().join("external");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        let preserved_link = external_dir.join("keep.drv");
+        create_symlink(Path::new("/nix/store/keep.drv"), &preserved_link);
+
+        let symlink_base = root.path().join("blzrd");
+        create_symlink(&external_dir, &symlink_base);
+
+        assert!(prepare_gc_roots_dir(&symlink_base).is_err());
+        assert!(preserved_link.symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn prepare_gc_roots_cleans_legacy_nix_symlinks_and_orphaned_run_dirs() {
+        let root = TestTempDir::new("stale");
+        let base_dir = root.path().join("blzrd");
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        let external_dir = root.path().join("external-dir");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::fs::write(external_dir.join("sentinel"), b"keep").unwrap();
+
+        let legacy_drv_link = base_dir.join("abc-nixos-system.drv");
+        let legacy_darwin_link = base_dir.join("def-darwin-system.drv");
+        let unrelated_symlink = base_dir.join("user-link");
+        create_symlink(
+            Path::new("/nix/store/abc-nixos-system.drv"),
+            &legacy_drv_link,
+        );
+        create_symlink(
+            Path::new("/nix/store/def-darwin-system.drv"),
+            &legacy_darwin_link,
+        );
+        create_symlink(&external_dir, &unrelated_symlink);
+
+        let orphaned_run = base_dir.join("run-424242-0123456789abcdef0123456789abcdef");
+        std::fs::create_dir_all(&orphaned_run).unwrap();
+        std::fs::write(orphaned_run.join(LOCK_FILE_NAME), b"").unwrap();
+        create_symlink(
+            Path::new("/nix/store/node.drv"),
+            &orphaned_run.join("node.drv"),
+        );
+
+        let orphaned_staging = base_dir.join(".staging-424242-abcdef0123456789abcdef0123456789");
+        std::fs::create_dir_all(&orphaned_staging).unwrap();
+        std::fs::write(orphaned_staging.join(LOCK_FILE_NAME), b"").unwrap();
+
+        let lookalike_dir = base_dir.join("run-424242-backup");
+        let unrelated_file = base_dir.join("notes.txt");
+        let unrelated_dir = base_dir.join("other-dir");
+        std::fs::create_dir_all(&lookalike_dir).unwrap();
+        std::fs::write(&unrelated_file, b"keep").unwrap();
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+
+        let guard = prepare_gc_roots_dir(&base_dir).unwrap();
+
+        assert!(legacy_drv_link.symlink_metadata().is_err());
+        assert!(legacy_darwin_link.symlink_metadata().is_err());
+        assert!(unrelated_symlink.symlink_metadata().is_ok());
+        assert!(external_dir.join("sentinel").exists());
+        assert!(!orphaned_run.exists());
+        assert!(!orphaned_staging.exists());
+        assert!(lookalike_dir.is_dir());
+        assert!(unrelated_file.exists());
+        assert!(unrelated_dir.is_dir());
+        assert!(guard.path().is_dir());
+    }
+
+    #[test]
+    fn prepare_gc_roots_preserves_locked_concurrent_runs_even_when_old() {
+        let root = TestTempDir::new("concurrent");
+        let base_dir = root.path().join("blzrd");
+
+        let guard_first = prepare_gc_roots_dir(&base_dir).unwrap();
+        let first_link = guard_first.path().join("node-a.drv");
+        create_symlink(Path::new("/nix/store/node-a.drv"), &first_link);
+
+        let guard_second = prepare_gc_roots_dir(&base_dir).unwrap();
+        assert_ne!(guard_first.path(), guard_second.path());
+        assert!(guard_first.path().is_dir());
+        assert!(first_link.symlink_metadata().is_ok());
+
+        // Even 48 hours later, a run directory whose lock is held is never reclaimed.
+        let modified = std::fs::metadata(guard_first.path())
+            .unwrap()
+            .modified()
+            .unwrap();
+        cleanup_stale_gc_roots(&base_dir, modified + Duration::from_hours(48));
+        assert!(guard_first.path().is_dir());
+        assert!(first_link.symlink_metadata().is_ok());
+        assert!(guard_second.path().is_dir());
+
+        let first_path = guard_first.path().to_path_buf();
+        drop(guard_first);
+        assert!(!first_path.exists());
+        assert!(guard_second.path().is_dir());
+    }
+
+    #[test]
+    fn cleanup_reclaims_lockless_orphan_only_after_grace_period() {
+        let root = TestTempDir::new("lockless");
+        let base_dir = root.path().join("blzrd");
+        let lockless_run = base_dir.join("run-424242-fedcba9876543210fedcba9876543210");
+        std::fs::create_dir_all(&lockless_run).unwrap();
+
+        let modified = std::fs::metadata(&lockless_run)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        cleanup_stale_gc_roots(
+            &base_dir,
+            modified + UNLOCKED_ORPHAN_GRACE_PERIOD - Duration::from_secs(1),
+        );
+        assert!(lockless_run.is_dir());
+
+        cleanup_stale_gc_roots(&base_dir, modified + UNLOCKED_ORPHAN_GRACE_PERIOD);
+        assert!(!lockless_run.exists());
     }
 }
