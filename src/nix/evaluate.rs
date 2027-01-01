@@ -330,6 +330,12 @@ fn cleanup_stale_gc_roots(base_dir: &Path, now: SystemTime) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagedDirKind {
+    Run,
+    Staging,
+}
+
 fn cleanup_stale_entry(entry: &std::fs::DirEntry, now: SystemTime) {
     let Ok(file_type) = entry.file_type() else {
         return;
@@ -352,14 +358,25 @@ fn cleanup_stale_entry(entry: &std::fs::DirEntry, now: SystemTime) {
     let Ok(name) = entry.file_name().into_string() else {
         return;
     };
-    if !is_managed_run_dir_name(&name) {
+    let Some(kind) = classify_managed_dir(&name) else {
         return;
-    }
+    };
 
-    cleanup_stale_run_dir(&path, now);
+    cleanup_stale_run_dir(&path, kind, now);
 }
 
-fn cleanup_stale_run_dir(path: &Path, now: SystemTime) {
+fn cleanup_stale_run_dir(path: &Path, kind: ManagedDirKind, now: SystemTime) {
+    if kind == ManagedDirKind::Staging {
+        // A fresh staging dir may exist between creating `.lock` and acquiring
+        // it; wait out the grace period before touching `.staging-*` at all.
+        let modified = std::fs::metadata(path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if !is_older_than(modified, now, UNLOCKED_ORPHAN_GRACE_PERIOD) {
+            return;
+        }
+    }
+
     let lock_path = path.join(LOCK_FILE_NAME);
     match OpenOptions::new().read(true).write(true).open(&lock_path) {
         Ok(lock_file) => match lock_file.try_lock() {
@@ -399,24 +416,23 @@ fn is_legacy_nix_gc_root_symlink(path: &Path) -> bool {
     std::fs::read_link(path).is_ok_and(|target| target.starts_with("/nix/store"))
 }
 
-fn is_managed_run_dir_name(name: &str) -> bool {
-    let Some(rest) = name
-        .strip_prefix(RUN_DIR_PREFIX)
-        .or_else(|| name.strip_prefix(STAGING_DIR_PREFIX))
-    else {
-        return false;
+fn classify_managed_dir(name: &str) -> Option<ManagedDirKind> {
+    let (kind, rest) = if let Some(rest) = name.strip_prefix(RUN_DIR_PREFIX) {
+        (ManagedDirKind::Run, rest)
+    } else {
+        (
+            ManagedDirKind::Staging,
+            name.strip_prefix(STAGING_DIR_PREFIX)?,
+        )
     };
-    let Some((pid_str, uuid_hex)) = rest.split_once('-') else {
-        return false;
-    };
-    let Ok(pid) = pid_str.parse::<u32>() else {
-        return false;
-    };
-    pid > 0
+    let (pid_str, uuid_hex) = rest.split_once('-')?;
+    let pid: u32 = pid_str.parse().ok()?;
+    let is_valid = pid > 0
         && uuid_hex.len() == 32
         && uuid_hex
             .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    is_valid.then_some(kind)
 }
 
 fn is_older_than(modified: Option<SystemTime>, now: SystemTime, max_age: Duration) -> bool {
@@ -667,25 +683,34 @@ mod tests {
     }
 
     #[test]
-    fn is_managed_run_dir_name_requires_pid_and_hex_uuid() {
+    fn classify_managed_dir_requires_pid_and_hex_uuid() {
         let valid_uuid = "0123456789abcdef0123456789abcdef";
-        assert!(is_managed_run_dir_name(&format!("run-1234-{valid_uuid}")));
-        assert!(is_managed_run_dir_name(&format!(
-            ".staging-1234-{valid_uuid}"
-        )));
+        assert_eq!(
+            classify_managed_dir(&format!("run-1234-{valid_uuid}")),
+            Some(ManagedDirKind::Run)
+        );
+        assert_eq!(
+            classify_managed_dir(&format!(".staging-1234-{valid_uuid}")),
+            Some(ManagedDirKind::Staging)
+        );
 
-        assert!(!is_managed_run_dir_name(&format!("run-0-{valid_uuid}")));
-        assert!(!is_managed_run_dir_name("run-424242-backup"));
-        assert!(!is_managed_run_dir_name("run-1234-"));
-        assert!(!is_managed_run_dir_name("run-1234"));
-        assert!(!is_managed_run_dir_name(&format!("run-abc-{valid_uuid}")));
-        assert!(!is_managed_run_dir_name(&format!("run--1234-{valid_uuid}")));
-        assert!(!is_managed_run_dir_name(&format!(
-            "other-1234-{valid_uuid}"
-        )));
-        assert!(!is_managed_run_dir_name(
-            "run-1234-0123456789ABCDEF0123456789ABCDEF"
-        ));
+        assert_eq!(classify_managed_dir(&format!("run-0-{valid_uuid}")), None);
+        assert_eq!(classify_managed_dir("run-424242-backup"), None);
+        assert_eq!(classify_managed_dir("run-1234-"), None);
+        assert_eq!(classify_managed_dir("run-1234"), None);
+        assert_eq!(classify_managed_dir(&format!("run-abc-{valid_uuid}")), None);
+        assert_eq!(
+            classify_managed_dir(&format!("run--1234-{valid_uuid}")),
+            None
+        );
+        assert_eq!(
+            classify_managed_dir(&format!("other-1234-{valid_uuid}")),
+            None
+        );
+        assert_eq!(
+            classify_managed_dir("run-1234-0123456789ABCDEF0123456789ABCDEF"),
+            None
+        );
     }
 
     #[test]
@@ -759,9 +784,9 @@ mod tests {
             &orphaned_run.join("node.drv"),
         );
 
-        let orphaned_staging = base_dir.join(".staging-424242-abcdef0123456789abcdef0123456789");
-        std::fs::create_dir_all(&orphaned_staging).unwrap();
-        std::fs::write(orphaned_staging.join(LOCK_FILE_NAME), b"").unwrap();
+        let fresh_staging = base_dir.join(".staging-424242-abcdef0123456789abcdef0123456789");
+        std::fs::create_dir_all(&fresh_staging).unwrap();
+        std::fs::write(fresh_staging.join(LOCK_FILE_NAME), b"").unwrap();
 
         let lookalike_dir = base_dir.join("run-424242-backup");
         let unrelated_file = base_dir.join("notes.txt");
@@ -777,11 +802,25 @@ mod tests {
         assert!(unrelated_symlink.symlink_metadata().is_ok());
         assert!(external_dir.join("sentinel").exists());
         assert!(!orphaned_run.exists());
-        assert!(!orphaned_staging.exists());
+        assert!(fresh_staging.is_dir());
         assert!(lookalike_dir.is_dir());
         assert!(unrelated_file.exists());
         assert!(unrelated_dir.is_dir());
         assert!(guard.path().is_dir());
+
+        // An unlocked staging directory is reclaimed once it outlives the grace period.
+        let staging_modified = std::fs::metadata(&fresh_staging)
+            .unwrap()
+            .modified()
+            .unwrap();
+        cleanup_stale_gc_roots(
+            &base_dir,
+            staging_modified + UNLOCKED_ORPHAN_GRACE_PERIOD - Duration::from_secs(1),
+        );
+        assert!(fresh_staging.is_dir());
+
+        cleanup_stale_gc_roots(&base_dir, staging_modified + UNLOCKED_ORPHAN_GRACE_PERIOD);
+        assert!(!fresh_staging.exists());
     }
 
     #[test]
